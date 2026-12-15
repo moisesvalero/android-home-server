@@ -340,7 +340,7 @@ class TestMediaDashboardServer(unittest.TestCase):
         source = self.peliculas_dir / "video.mp4"
         target = self.series_dir / "video.mp4"
         source.write_bytes(b"movie")
-        with patch("os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+        with patch("os.link", create=True, side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
             with patch("shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError):
                     dashboard_server.publish_file(source, target)
@@ -350,6 +350,39 @@ class TestMediaDashboardServer(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"movie")
             with self.assertRaises(FileExistsError):
                 dashboard_server.publish_file(source, target)
+
+    @patch("os.link", new=None, create=True)
+    def test_termux_without_link(self):
+        source = self.peliculas_dir / "video.part"
+        target = self.peliculas_dir / "video.mp4"
+        source.write_bytes(b"movie")
+        dashboard_server.publish_file(source, target, staged=True)
+        self.assertFalse(source.exists())
+        source.write_bytes(b"second")
+        with self.assertRaises(FileExistsError):
+            dashboard_server.publish_file(source, target, staged=True)
+        self.assertEqual(target.read_bytes(), b"movie")
+        dashboard_server.transfer_video(target, self.series_dir / target.name, copy=True)
+        self.assertEqual((self.series_dir / target.name).read_bytes(), b"movie")
+        self.assertTrue(target.exists())
+
+    @patch("os.link", new=None, create=True)
+    def test_termux_move_does_not_duplicate_video(self):
+        source = self.peliculas_dir / "video.mp4"
+        target = self.series_dir / source.name
+        source.write_bytes(b"movie")
+        source.with_suffix(".jpg").write_bytes(b"cover")
+        inode = source.stat().st_ino
+        with patch("os.replace", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                dashboard_server.transfer_video(source, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".jpg").exists())
+        self.assertEqual(source.read_bytes(), b"movie")
+        dashboard_server.transfer_video(source, target)
+        self.assertEqual(target.stat().st_ino, inode)
+        self.assertEqual(target.with_suffix(".jpg").read_bytes(), b"cover")
+        self.assertFalse(source.exists())
 
     def test_existing_upload_survives_disconnect(self):
         target = self.peliculas_dir / "film.mp4"

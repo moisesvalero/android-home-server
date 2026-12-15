@@ -143,21 +143,35 @@ def get_system_metrics() -> Dict[str, Any]:
     }
 
 
-def publish_file(source: Path, destination: Path, *, copy=False):
+def publish_file(source: Path, destination: Path, *, copy=False, staged=False):
     """Publica sin sustituir el destino, incluso con peticiones concurrentes."""
     if copy:
-        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part") as temp:
-            with source.open("rb") as src:
-                shutil.copyfileobj(src, temp, length=65536)
-            temp.flush()
-            publish_file(Path(temp.name), destination)
+        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as temp:
+            partial = Path(temp.name)
+        try:
+            shutil.copyfile(source, partial)
+            publish_file(partial, destination, staged=True)
+        finally:
+            partial.unlink(missing_ok=True)
         return
-    try:
-        os.link(source, destination)
+    link = getattr(os, "link", None)
+    if link is not None:
+        try:
+            link(source, destination)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
+                raise
+    if staged:
+        # Termux puede carecer de os.link. Reservar el nombre antes de
+        # publicar en el mismo volumen sin duplicar el vídeo.
+        with destination.open("xb"):
+            try:
+                os.replace(source, destination)
+            except OSError:
+                destination.unlink(missing_ok=True)
+                raise
         return
-    except OSError as exc:
-        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
-            raise
     # Si el volumen no admite enlaces, reservar el destino de forma exclusiva.
     with source.open("rb") as src, destination.open("xb") as dst:
         try:
@@ -178,15 +192,18 @@ def transfer_video(source: Path, destination: Path, *, copy=False):
         raise FileExistsError(destination)
     if transfer_cover and new_cover.exists():
         raise FileExistsError(new_cover)
-    publish_file(source, destination, copy=copy)
     if transfer_cover:
-        try:
-            publish_file(cover, new_cover, copy=copy)
-        except OSError:
-            destination.unlink(missing_ok=True)
-            raise
+        publish_file(cover, new_cover, copy=copy)
+    move_directly = not copy and getattr(os, "link", None) is None
+    try:
+        publish_file(source, destination, copy=copy, staged=move_directly)
+    except OSError:
+        if transfer_cover:
+            new_cover.unlink(missing_ok=True)
+        raise
     if not copy:
-        source.unlink()
+        if not move_directly:
+            source.unlink()
         if transfer_cover:
             cover.unlink()
 
@@ -530,7 +547,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                         f.write(chunk)
                         remaining -= len(chunk)
                 if not interrupted:
-                    publish_file(partial, target_file)
+                    publish_file(partial, target_file, staged=True)
             except FileExistsError:
                 self._send_error_json("Ya existe un vídeo con ese nombre.", 409)
                 return
