@@ -41,10 +41,10 @@ def save_state(state: dict) -> None:
         print(f"[WARN] No se pudo guardar el estado de batería: {e}", file=sys.stderr)
 
 
-def send_telegram_alert(text: str) -> None:
+def send_telegram_alert(text: str) -> bool:
     if not BOT_TOKEN or not CHAT_ID:
         print(text)
-        return
+        return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = urllib.parse.urlencode({
         "chat_id": CHAT_ID,
@@ -53,10 +53,11 @@ def send_telegram_alert(text: str) -> None:
     }).encode("utf-8")
     try:
         req = urllib.request.Request(url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=10):
-            pass
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return json.load(response).get("ok") is True
     except Exception as e:
         print(f"[ERROR] No se pudo enviar alerta a Telegram: {e}", file=sys.stderr)
+        return False
 
 
 def get_battery_info():
@@ -110,19 +111,19 @@ def main():
                     f"La temperatura ha superado el umbral de 45 °C. "
                     f"Revisa la ventilación del móvil o retira el cargador temporalmente."
                 )
-                send_telegram_alert(msg)
-                state["last_temp_alert_ts"] = now
-                state["last_temp_level"] = current_temp_level
-                print(f"Alerta de temperatura enviada: {temp:.1f} °C ({current_temp_level})")
+                if send_telegram_alert(msg):
+                    state["last_temp_alert_ts"] = now
+                    state["last_temp_level"] = current_temp_level
+                    print(f"Alerta de temperatura enviada: {temp:.1f} °C ({current_temp_level})")
         elif temp < 40.0 and state.get("last_temp_level"):
             # Notificación de normalización de temperatura
-            send_telegram_alert(
+            if send_telegram_alert(
                 f"✅ *TEMPERATURA NORMALIZADA EN {SERVER_NAME}*\n\n"
                 f"🌡️ *Temperatura actual:* `{temp:.1f} °C`\n"
                 f"El dispositivo ha vuelto a parámetros térmicos seguros."
-            )
-            state["last_temp_level"] = None
-            state["last_temp_alert_ts"] = 0
+            ):
+                state["last_temp_level"] = None
+                state["last_temp_alert_ts"] = 0
 
     # 2. Evaluación de Batería Baja
     if pct <= 25:
@@ -145,19 +146,19 @@ def main():
                 + (f"🌡️ *Temperatura:* `{temp:.1f} °C`\n\n" if temp is not None else "\n")
                 + "El nivel de batería es bajo. Conecta el cargador para evitar que el servidor se apague."
             )
-            send_telegram_alert(msg)
-            state["last_battery_alert_ts"] = now
-            state["last_battery_level"] = current_bat_level
-            print(f"Alerta de batería enviada: {pct}% ({current_bat_level})")
-    elif pct > 35 and state.get("last_battery_level") and "CHARGING" in status.upper():
+            if send_telegram_alert(msg):
+                state["last_battery_alert_ts"] = now
+                state["last_battery_level"] = current_bat_level
+                print(f"Alerta de batería enviada: {pct}% ({current_bat_level})")
+    elif pct > 35 and state.get("last_battery_level") and status.upper() in {"CHARGING", "FULL"}:
         # Recuperación de batería
-        send_telegram_alert(
+        if send_telegram_alert(
             f"✅ *BATERÍA RECUPERADA EN {SERVER_NAME}*\n\n"
             f"🔋 *Nivel actual:* `{pct}%` ({status})\n"
             f"El servidor dispone de suficiente energía para continuar operando."
-        )
-        state["last_battery_level"] = None
-        state["last_battery_alert_ts"] = 0
+        ):
+            state["last_battery_level"] = None
+            state["last_battery_alert_ts"] = 0
 
     save_state(state)
 

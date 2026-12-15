@@ -17,6 +17,8 @@ import sys
 import os
 import json
 import shutil
+import tempfile
+import errno
 import socket
 import urllib.parse
 import subprocess
@@ -139,6 +141,54 @@ def get_system_metrics() -> Dict[str, Any]:
         "dlna_online": dlna_online,
         "uptime": uptime_str
     }
+
+
+def publish_file(source: Path, destination: Path, *, copy=False):
+    """Publica sin sustituir el destino, incluso con peticiones concurrentes."""
+    if copy:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part") as temp:
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, temp, length=65536)
+            temp.flush()
+            publish_file(Path(temp.name), destination)
+        return
+    try:
+        os.link(source, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
+            raise
+    # Si el volumen no admite enlaces, reservar el destino de forma exclusiva.
+    with source.open("rb") as src, destination.open("xb") as dst:
+        try:
+            shutil.copyfileobj(src, dst, length=65536)
+            dst.flush()
+        except OSError:
+            destination.unlink(missing_ok=True)
+            raise
+
+
+def transfer_video(source: Path, destination: Path, *, copy=False):
+    if source == destination and not copy:
+        return
+    cover = source.with_suffix(".jpg")
+    new_cover = destination.with_suffix(".jpg")
+    transfer_cover = cover.is_file() and cover != new_cover
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    if transfer_cover and new_cover.exists():
+        raise FileExistsError(new_cover)
+    publish_file(source, destination, copy=copy)
+    if transfer_cover:
+        try:
+            publish_file(cover, new_cover, copy=copy)
+        except OSError:
+            destination.unlink(missing_ok=True)
+            raise
+    if not copy:
+        source.unlink()
+        if transfer_cover:
+            cover.unlink()
 
 
 class MediaDashboardHandler(BaseHTTPRequestHandler):
@@ -456,12 +506,17 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+            if target_file.exists() or (target_dir / safe_name).is_symlink():
+                self._send_error_json("Ya existe un vídeo con ese nombre.", 409)
+                return
+            partial = None
             interrupted = False
             try:
                 # Streaming en bloques de 64 KB a disco para no ocupar memoria RAM
                 remaining = content_length
                 chunk_size = 64 * 1024  # 64 KB
-                with open(target_file, "wb") as f:
+                with tempfile.NamedTemporaryFile(dir=target_dir, suffix=".part", delete=False) as f:
+                    partial = Path(f.name)
                     while remaining > 0:
                         read_bytes = min(remaining, chunk_size)
                         try:
@@ -474,26 +529,24 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                             break
                         f.write(chunk)
                         remaining -= len(chunk)
-            except Exception as e:
-                # Fallo real de escritura (disco lleno, permisos...): el parcial
-                # no sirve para nada, así que se descarta en vez de dejar un
-                # vídeo incompleto en la biblioteca.
-                target_file.unlink(missing_ok=True)
-                print(f"[!] Error durante la subida: {e}", file=sys.stderr)
+                if not interrupted:
+                    publish_file(partial, target_file)
+            except FileExistsError:
+                self._send_error_json("Ya existe un vídeo con ese nombre.", 409)
+                return
+            except OSError as e:
                 self._send_error_json(f"Error escribiendo archivo: {e}", 500)
                 return
+            finally:
+                if partial is not None:
+                    partial.unlink(missing_ok=True)
 
             if interrupted:
-                # El cliente canceló o reinició la subida. Se descarta el
-                # parcial para no dejar un vídeo incompleto visible en la
-                # biblioteca (el cliente siempre reenvía el archivo entero).
-                saved = target_file.stat().st_size if target_file.exists() else 0
-                target_file.unlink(missing_ok=True)
-                print(f"[~] Subida interrumpida ({format_bytes(saved)} descartados): {safe_name}")
                 try:
-                    self._send_json({"status": "interrupted", "discarded": saved, "filename": safe_name}, status=499)
-                except Exception:
-                    pass  # Conexión ya cerrada por el cliente
+                    self._send_json({"status": "interrupted", "discarded": content_length - remaining,
+                                     "filename": safe_name}, status=499)
+                except OSError:
+                    pass  # El cliente ya cerró la conexión
                 return
 
             # A partir de aquí el archivo ya está completo en disco: nada de lo
@@ -553,17 +606,11 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Acceso denegado a destino.", 403)
                     return
 
-                if dest_file.exists() and dest_file != target_file:
-                    self._send_error_json("Ya existe un archivo con ese nombre.", 409)
+                try:
+                    transfer_video(target_file, dest_file)
+                except FileExistsError:
+                    self._send_error_json("El vídeo o su carátula ya existen en el destino.", 409)
                     return
-
-                target_file.rename(dest_file)
-
-                # Renombrar carátula asociada si existe
-                old_cover = target_file.with_suffix(".jpg")
-                new_cover = dest_file.with_suffix(".jpg")
-                if old_cover.exists() and old_cover.is_file():
-                    old_cover.rename(new_cover)
 
                 print(f"[✓] Vídeo renombrado: {target_file.name} -> {dest_file.name}")
                 self._send_json({
@@ -597,19 +644,13 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     return
 
                 target_dir = SERIES_DIR if destination == "series" else PELICULAS_DIR
-                dest_file = (target_dir / target_file.name).resolve()
+                dest_file = target_dir / target_file.name
 
-                if dest_file == target_file:
-                    self._send_json({"status": "ok", "message": "El archivo ya está en el destino.", "new_path": rel_path})
+                try:
+                    transfer_video(target_file, dest_file)
+                except FileExistsError:
+                    self._send_error_json("El vídeo o su carátula ya existen en el destino.", 409)
                     return
-
-                target_file.rename(dest_file)
-
-                # Mover carátula asociada si existe
-                old_cover = target_file.with_suffix(".jpg")
-                new_cover = dest_file.with_suffix(".jpg")
-                if old_cover.exists() and old_cover.is_file():
-                    old_cover.rename(new_cover)
 
                 print(f"[✓] Vídeo movido a {destination}: {target_file.name}")
                 self._send_json({
@@ -642,21 +683,18 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     return
 
                 target_dir = SERIES_DIR if destination == "series" else PELICULAS_DIR
-                dest_name = target_file.name
-                dest_file = (target_dir / dest_name).resolve()
-
-                # Si ya existe en destino, agregar sufijo _copia
-                if dest_file.exists():
-                    dest_name = f"{target_file.stem}_copia{target_file.suffix}"
-                    dest_file = (target_dir / dest_name).resolve()
-
-                shutil.copy2(target_file, dest_file)
-
-                # Copiar carátula si existe
-                old_cover = target_file.with_suffix(".jpg")
-                new_cover = dest_file.with_suffix(".jpg")
-                if old_cover.exists() and old_cover.is_file():
-                    shutil.copy2(old_cover, new_cover)
+                for number in range(1000):
+                    suffix = "" if number == 0 else ("_copia" if number == 1 else f"_copia{number}")
+                    dest_name = f"{target_file.stem}{suffix}{target_file.suffix}"
+                    dest_file = target_dir / dest_name
+                    try:
+                        transfer_video(target_file, dest_file, copy=True)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    self._send_error_json("No hay nombre libre para la copia.", 409)
+                    return
 
                 print(f"[✓] Vídeo copiado a {destination}: {dest_name}")
                 self._send_json({

@@ -55,7 +55,7 @@ echo "[*] Creando entorno virtual Python en $HOME/.hermes-venv..."
 python3 -m venv --system-site-packages "$HOME/.hermes-venv"
 "$HOME/.hermes-venv/bin/pip" install --upgrade pip
 "$HOME/.hermes-venv/bin/pip" install -r "$HOME/.hermes/requirements.txt"
-"$HOME/.hermes-venv/bin/pip" install hermes-agent || echo "[!] Nota: Puedes usar los crons independientes o hermes-agent según prefieras."
+"$HOME/.hermes-venv/bin/pip" install hermes-agent || echo "[!] Falló la instalación de Hermes. Se comprobará si ya está disponible." >&2
 
 # 5. Configurar auto-arranque en Termux:Boot si está disponible
 echo "[*] Configurando auto-arranque en ~/.termux/boot/..."
@@ -67,8 +67,10 @@ chmod +x "$HOME/.termux/boot/start-services.sh"
 echo "[*] Registrando servicios en PM2..."
 
 # 6.1 Agente Hermes (si está instalado)
-if [ -f "$HOME/.hermes-venv/bin/hermes" ]; then
+hermes_started=0
+if [ -x "$HOME/.hermes-venv/bin/hermes" ] && "$HOME/.hermes-venv/bin/python" -c "import hermes_cli.main"; then
     pm2 start "$HOME/.hermes-venv/bin/python" --name "hermes" -- -m hermes_cli.main gateway run --accept-hooks
+    hermes_started=1
 fi
 
 # 6.2 Servidor Multimedia DLNA y Dashboard Web
@@ -79,6 +81,10 @@ fi
 pm2 save
 
 echo ""
+if [ "${hermes_started:-0}" != 1 ]; then
+    echo "[!] Instalación parcial. Hermes y sus crons no se han iniciado. Revisa los errores anteriores." >&2
+    exit 1
+fi
 echo "=== ✅ INSTALACIÓN COMPLETADA ==="
 echo "Comandos útiles de gestión:"
 echo "  pm2 status         -> Ver estado de los servicios en vivo"

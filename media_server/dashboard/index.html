@@ -1783,7 +1783,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
           <p class="modal-chip-value" data-i18n="incompatibleModalDestVal">Formato compatible .mp4 (H.264 / AAC)</p>
         </div>
 
-        <div id="helper-status-badge" class="mt-3 flex items-center gap-2 text-xs text-slate-500">
+        <div id="helper-status-badge" role="status" aria-live="polite" class="mt-3 flex items-center gap-2 text-xs text-slate-500">
           <span class="size-2 rounded-full bg-slate-400 inline-block"></span>
           <span data-i18n="helperChecking">Comprobando asistente en tu Mac...</span>
         </div>
@@ -2024,6 +2024,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         convertCompleted: "✓ ¡Completado!",
         convertSuccessMsg: "✓ ¡Vídeo convertido y subido al servidor con éxito!",
         convertRetry: "🪄 Reintentar Convertir",
+        uploadUnconfirmed: "No se pudo confirmar la subida. Comprueba la biblioteca antes de reintentar.",
         convertHelperError: "Error conectando con el Mac Helper. Inícialo con: python3 media_server/mac_helper.py",
         copied: "¡Copiado!",
         plugAc: "⚡ Cargando (AC)",
@@ -2238,6 +2239,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         convertCompleted: "✓ Completed!",
         convertSuccessMsg: "✓ Video converted and uploaded to server successfully!",
         convertRetry: "🪄 Retry Conversion",
+        uploadUnconfirmed: "Upload not confirmed. Check your library before retrying.",
         convertHelperError: "Error connecting to Mac Helper. Start it with: python3 media_server/mac_helper.py",
         copied: "Copied!",
         plugAc: "⚡ Charging (AC)",
@@ -2537,7 +2539,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
       }
 
       const servidorUploadUrl = `${window.location.origin}/api/upload`;
-      const url = `http://127.0.0.1:8095/api/convert?name=${encodeURIComponent(currentIncompatibleFile.name)}&category=${encodeURIComponent(activeUploadCategory)}&servidor_url=${encodeURIComponent(servidorUploadUrl)}`;
+      const url = `http://127.0.0.1:8095/api/convert?name=${encodeURIComponent(currentIncompatibleFile.name)}&category=${encodeURIComponent(activeUploadCategory)}&server_url=${encodeURIComponent(servidorUploadUrl)}`;
 
       fetch(url, {
         method: 'POST',
@@ -2547,11 +2549,13 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         },
         body: currentIncompatibleFile
       })
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
+      .then(async res => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return data;
       })
       .then(data => {
+        if (data.uploaded !== true) throw new Error(t('uploadUnconfirmed'));
         if (btn) {
           btn.innerHTML = `<span>${t('convertCompleted')}</span>`;
           btn.classList.add('bg-emerald-600');
@@ -2561,7 +2565,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         }
         setTimeout(() => {
           closeIncompatibleModal();
-          if (typeof fetchMediaList === 'function') fetchMediaList();
+          if (typeof fetchAllMedia === 'function') fetchAllMedia();
           if (typeof fetchSystemMetrics === 'function') fetchSystemMetrics();
         }, 1500);
       })
@@ -2571,7 +2575,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
           btn.innerHTML = `<span>${t('convertRetry')}</span>`;
         }
         if (badge) {
-          badge.innerHTML = `<span class="size-2 rounded-full bg-red-500 inline-block"></span><span class="text-red-600">${t('convertHelperError')}</span>`;
+          badge.textContent = err instanceof TypeError ? t('convertHelperError') : err.message;
         }
       });
     }

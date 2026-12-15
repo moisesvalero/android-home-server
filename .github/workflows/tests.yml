@@ -1,0 +1,24 @@
+name: Pruebas
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preparar FFmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - name: Sintaxis y pruebas
+        run: |
+          for file in *.sh media_server/*.sh; do bash -n "$file"; done
+          python3 -m compileall -q scripts media_server plugins tests
+          python3 -m unittest discover -s tests

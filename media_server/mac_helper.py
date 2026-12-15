@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import os
 import shutil
+import tempfile
 import hashlib
 import subprocess
 import urllib.request
@@ -89,103 +90,108 @@ class MacHelperHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/convert":
             raw_name = query.get("name", ["video.avi"])[0]
             category = query.get("category", ["peliculas"])[0]
-            server_url = query.get("server_url", [""])[0]
+            server_url = query.get("server_url", query.get("servidor_url", [""]))[0]
 
             safe_name = os.path.basename(raw_name).strip() or "video.avi"
             stem = Path(safe_name).stem
             out_name = f"{stem}.mp4"
 
             TEMP_DIR.mkdir(parents=True, exist_ok=True)
-            input_file = TEMP_DIR / safe_name
-            temp_output = TEMP_DIR / f"{out_name}.convirtiendo"
-            final_output = TEMP_DIR / out_name
+            with tempfile.TemporaryDirectory(prefix="job_", dir=TEMP_DIR) as directory:
+                job_dir = Path(directory)
+                input_file = job_dir / "input.avi"
+                temp_output = job_dir / "converted.mp4"
+                final_output = job_dir / out_name
 
-            # 1. Leer el archivo recibido desde el navegador
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length <= 0:
-                self._send_json({"error": "Archivo vacío o Content-Length ausente"}, 400)
-                return
+                # 1. Leer el archivo recibido desde el navegador
+                content_length = int(self.headers.get("Content-Length", 0))
+                if content_length <= 0:
+                    self._send_json({"error": "Archivo vacío o Content-Length ausente"}, 400)
+                    return
 
-            print(f"[*] [Mac Helper] Recibiendo '{safe_name}' ({format_bytes(content_length)})...")
-            remaining = content_length
-            chunk_size = 64 * 1024
-            with open(input_file, "wb") as f:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, chunk_size))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    remaining -= len(chunk)
+                print(f"[*] [Mac Helper] Recibiendo '{safe_name}' ({format_bytes(content_length)})...")
+                remaining = content_length
+                chunk_size = 64 * 1024
+                with open(input_file, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, chunk_size))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
 
-            if not input_file.exists() or input_file.stat().st_size == 0:
-                self._send_json({"error": "No se pudo recibir el archivo"}, 400)
-                return
+                if remaining or not input_file.stat().st_size:
+                    self._send_json({"error": "No se pudo recibir el archivo"}, 400)
+                    return
 
-            ffmpeg_bin = get_ffmpeg_path() or "ffmpeg"
-            print(f"[*] [Mac Helper] Convirtiendo en el Mac a MP4 con {ffmpeg_bin}...")
-            # 2. Ejecutar ffmpeg con los parámetros certificados
-            cmd = [
-                ffmpeg_bin, "-y", "-i", str(input_file),
-                "-c:v", "libx264", "-profile:v", "main", "-level", "4.0", "-crf", "20",
-                "-preset", "medium", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-                "-map_metadata", "-1", "-movflags", "+faststart",
-                str(temp_output)
-            ]
+                ffmpeg_bin = get_ffmpeg_path() or "ffmpeg"
+                print(f"[*] [Mac Helper] Convirtiendo en el Mac a MP4 con {ffmpeg_bin}...")
+                # 2. Ejecutar ffmpeg con los parámetros certificados
+                cmd = [
+                    ffmpeg_bin, "-y", "-i", str(input_file),
+                    "-c:v", "libx264", "-profile:v", "main", "-level", "4.0", "-crf", "20",
+                    "-preset", "medium", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                    "-map_metadata", "-1", "-movflags", "+faststart",
+                    str(temp_output)
+                ]
 
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if proc.returncode != 0 or not temp_output.exists():
-                input_file.unlink(missing_ok=True)
-                temp_output.unlink(missing_ok=True)
-                self._send_json({"error": "Falló la transcodificación con ffmpeg en el Mac"}, 500)
-                return
+                proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if proc.returncode != 0 or not temp_output.exists():
+                    input_file.unlink(missing_ok=True)
+                    temp_output.unlink(missing_ok=True)
+                    self._send_json({"error": "Falló la transcodificación con ffmpeg en el Mac"}, 500)
+                    return
 
-            # 3. Verificación de integridad por SHA-256
-            hasher = hashlib.sha256()
-            with open(temp_output, "rb") as f:
-                while chunk := f.read(65536):
-                    hasher.update(chunk)
-            sha256_hash = hasher.hexdigest()
+                # 3. Verificación de integridad por SHA-256
+                hasher = hashlib.sha256()
+                with open(temp_output, "rb") as f:
+                    while chunk := f.read(65536):
+                        hasher.update(chunk)
+                sha256_hash = hasher.hexdigest()
 
-            # Renombrar de .convirtiendo a .mp4
-            temp_output.rename(final_output)
-            print(f"[✓] [Mac Helper] Conversión lista: {out_name} (SHA256: {sha256_hash[:8]}...)")
+                # Usar el nombre definitivo tras la conversión
+                temp_output.replace(final_output)
+                print(f"[✓] [Mac Helper] Conversión lista: {out_name} (SHA256: {sha256_hash[:8]}...)")
 
-            # 4. Si se proporcionó URL del servidor, subir directamente
-            uploaded = False
-            if server_url:
-                try:
-                    upload_target = f"{server_url}?name={urllib.parse.quote(out_name)}&category={urllib.parse.quote(category)}"
-                    print(f"[*] [Mac Helper] Subiendo automáticamente al Android Server: {upload_target}...")
-                    file_size = final_output.stat().st_size
-                    with open(final_output, "rb") as f_out:
-                        req = urllib.request.Request(
-                            upload_target,
-                            data=f_out,
-                            headers={
-                                "Content-Type": "application/octet-stream",
-                                "Content-Length": str(file_size)
-                            },
-                            method="POST"
-                        )
-                        with urllib.request.urlopen(req, timeout=300) as resp:
-                            if resp.status == 200:
-                                uploaded = True
-                                print(f"[✓] [Mac Helper] Subida completada con éxito al Android Server!")
-                except Exception as e:
-                    print(f"[!] [Mac Helper] Error subiendo al servidor: {e}", file=sys.stderr)
+                # 4. Si se proporcionó URL del servidor, subir directamente
+                uploaded = False
+                if server_url:
+                    try:
+                        upload_target = f"{server_url}?name={urllib.parse.quote(out_name)}&category={urllib.parse.quote(category)}"
+                        print(f"[*] [Mac Helper] Subiendo automáticamente al Android Server: {upload_target}...")
+                        file_size = final_output.stat().st_size
+                        with open(final_output, "rb") as f_out:
+                            req = urllib.request.Request(
+                                upload_target,
+                                data=f_out,
+                                headers={
+                                    "Content-Type": "application/octet-stream",
+                                    "Content-Length": str(file_size)
+                                },
+                                method="POST"
+                            )
+                            with urllib.request.urlopen(req, timeout=300) as resp:
+                                if resp.status == 200 and json.load(resp).get("status") == "ok":
+                                    uploaded = True
+                                    print(f"[✓] [Mac Helper] Subida completada con éxito al Android Server!")
+                    except Exception as e:
+                        print(f"[!] [Mac Helper] Error subiendo al servidor: {e}", file=sys.stderr)
 
-            # Limpiar archivo original temporal
-            input_file.unlink(missing_ok=True)
-            if uploaded:
-                final_output.unlink(missing_ok=True)
+                if not uploaded:
+                    recovery = Path(tempfile.mkdtemp(prefix="pendiente_", dir=TEMP_DIR)) / out_name
+                    final_output.replace(recovery)
+                    message = f"Vídeo convertido en el Mac, sin subir. Puedes subir manualmente {recovery}"
+                    if server_url:
+                        self._send_json({"status": "error", "uploaded": False, "error": message}, 502)
+                        return
 
             self._send_json({
                 "status": "ok",
                 "filename": out_name,
                 "sha256": sha256_hash,
                 "uploaded": uploaded,
-                "message": "Vídeo convertido y subido al Android Server con éxito"
+                "message": "Vídeo convertido y subido al Android Server con éxito" if uploaded else message
             })
             return
 

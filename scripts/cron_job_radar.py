@@ -157,10 +157,10 @@ RESULTADOS CRUDOS:
         return ""
 
 
-def send_telegram(text: str):
+def send_telegram(text: str) -> bool:
     if not BOT_TOKEN or not CHAT_ID or not text:
         print(text)
-        return
+        return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = urllib.parse.urlencode({
         "chat_id": CHAT_ID,
@@ -170,16 +170,21 @@ def send_telegram(text: str):
     }).encode("utf-8")
     try:
         req = urllib.request.Request(url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=15):
+        with urllib.request.urlopen(req, timeout=15) as response:
+            if json.load(response).get("ok") is not True:
+                return False
             print("[+] Notificación de empleo enviada a Telegram.")
+            return True
     except Exception as e:
         print(f"[ERROR] Error enviando a Telegram: {e}", file=sys.stderr)
+        return False
 
 
 def main():
     seen = load_seen_jobs()
     queries = build_search_queries()
     new_jobs = []
+    pending = set()
 
     print(f"[*] Lanzando rastreo de empleo en {len(queries)} consultas...")
     for q in queries:
@@ -188,17 +193,20 @@ def main():
             url = r.get("url", "")
             if not is_valid_job_url(url):
                 continue
-            if url in seen:
+            if url in seen or url in pending:
                 continue
             new_jobs.append(r)
-            seen[url] = datetime.now().isoformat()
+            pending.add(url)
 
     print(f"[+] Total ofertas nuevas encontradas: {len(new_jobs)}")
     if new_jobs:
-        report = process_with_llm(new_jobs[:15])
-        if report:
-            send_telegram(report)
-        save_seen_jobs(seen)
+        batch = new_jobs[:15]
+        report = process_with_llm(batch)
+        if report and send_telegram(report):
+            links = {url.rstrip(".,;:!)]") for url in re.findall(r"https?://[^\s<>]+", report)}
+            delivered = [job["url"] for job in batch if job["url"] in links]
+            seen.update(dict.fromkeys(delivered, datetime.now().isoformat()))
+            save_seen_jobs(seen)
     else:
         print("[-] No hay ofertas nuevas en este ciclo.")
 

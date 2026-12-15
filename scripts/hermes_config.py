@@ -71,13 +71,13 @@ def get_env_var(key: str, default: str = "") -> str:
 def get_llm_config() -> dict:
     """
     Devuelve la configuración del LLM activo compatible con la API de OpenAI.
-    Detecta automáticamente DeepSeek, OpenAI, Groq, OpenRouter, Gemini u Ollama.
+    Detecta automáticamente DeepSeek, OpenAI, Groq, OpenRouter u Ollama.
     """
     load_env()
-    provider = get_env_var("DEFAULT_LLM_PROVIDER", "").lower()
+    provider = get_env_var("DEFAULT_LLM_PROVIDER", "").strip().lower()
     
     # 1. DeepSeek (por defecto si no se especifica o si hay clave DeepSeek)
-    if provider == "deepseek" or get_env_var("DEEPSEEK_API_KEY"):
+    if provider == "deepseek" or (not provider and get_env_var("DEEPSEEK_API_KEY")):
         return {
             "provider": "deepseek",
             "api_key": get_env_var("DEEPSEEK_API_KEY"),
@@ -86,7 +86,7 @@ def get_llm_config() -> dict:
         }
     
     # 2. OpenAI
-    if provider == "openai" or get_env_var("OPENAI_API_KEY"):
+    if provider == "openai" or (not provider and get_env_var("OPENAI_API_KEY")):
         return {
             "provider": "openai",
             "api_key": get_env_var("OPENAI_API_KEY"),
@@ -95,7 +95,7 @@ def get_llm_config() -> dict:
         }
 
     # 3. OpenRouter
-    if provider == "openrouter" or get_env_var("OPENROUTER_API_KEY"):
+    if provider == "openrouter" or (not provider and get_env_var("OPENROUTER_API_KEY")):
         return {
             "provider": "openrouter",
             "api_key": get_env_var("OPENROUTER_API_KEY"),
@@ -104,7 +104,7 @@ def get_llm_config() -> dict:
         }
 
     # 4. Groq
-    if provider == "groq" or get_env_var("GROQ_API_KEY"):
+    if provider == "groq" or (not provider and get_env_var("GROQ_API_KEY")):
         return {
             "provider": "groq",
             "api_key": get_env_var("GROQ_API_KEY"),
@@ -113,13 +113,16 @@ def get_llm_config() -> dict:
         }
 
     # 5. Ollama / Local
-    if provider == "ollama" or get_env_var("OLLAMA_BASE_URL"):
+    if provider == "ollama" or (not provider and get_env_var("OLLAMA_BASE_URL")):
         return {
             "provider": "ollama",
             "api_key": "ollama",
             "base_url": get_env_var("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1").rstrip("/"),
             "model": get_env_var("DEFAULT_LLM_MODEL", "llama3.2")
         }
+
+    if provider:
+        raise ValueError(f"Proveedor LLM no compatible: {provider}")
 
     # Fallback genérico
     return {
