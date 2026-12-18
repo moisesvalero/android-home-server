@@ -90,6 +90,7 @@ class MacHelperHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/convert":
             raw_name = query.get("name", ["video.avi"])[0]
             category = query.get("category", ["peliculas"])[0]
+            storage = (query.get("storage", ["internal"])[0] or "internal").strip().lower()
             server_url = query.get("server_url", query.get("servidor_url", [""]))[0]
 
             safe_name = os.path.basename(raw_name).strip() or "video.avi"
@@ -158,7 +159,11 @@ class MacHelperHandler(BaseHTTPRequestHandler):
                 uploaded = False
                 if server_url:
                     try:
-                        upload_target = f"{server_url}?name={urllib.parse.quote(out_name)}&category={urllib.parse.quote(category)}"
+                        upload_target = (
+                            f"{server_url}?name={urllib.parse.quote(out_name)}"
+                            f"&category={urllib.parse.quote(category)}"
+                            f"&storage={urllib.parse.quote(storage)}"
+                        )
                         print(f"[*] [Mac Helper] Subiendo automáticamente al Android Server: {upload_target}...")
                         file_size = final_output.stat().st_size
                         with open(final_output, "rb") as f_out:

@@ -25,12 +25,13 @@ class ConversionTests(unittest.TestCase):
             for success in (True, False):
                 handler = mac_helper.MacHelperHandler.__new__(mac_helper.MacHelperHandler)
                 handler.headers = {"Content-Length": str(len(data))}
-                handler.path = "/api/convert?name=sample.avi&server_url=http://10.0.0.5:8090/api/upload"
+                handler.path = "/api/convert?name=sample.avi&storage=external&server_url=http://10.0.0.5:8090/api/upload"
                 handler.rfile = BytesIO(data)
                 handler._send_json = Mock()
 
                 def upload(req, **kwargs):
                     self.assertIn("/api/upload?name=sample.mp4", req.full_url)
+                    self.assertIn("&storage=external", req.full_url)
                     self.assertIn(b"ftyp", req.data.read(32))
                     if not success:
                         raise TimeoutError("simulated")

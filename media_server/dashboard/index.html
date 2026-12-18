@@ -223,16 +223,21 @@ html.dark .segmented-control-wrapper {
   user-select: none;
 }
 
-.segmented-btn:hover:not(.active) {
+.segmented-btn:hover:not(.active):not(:disabled) {
   color: #0f172a;
   background: rgba(255, 255, 255, 0.5);
+}
+
+.segmented-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 html.dark .segmented-btn {
   color: #94a3b8;
 }
 
-html.dark .segmented-btn:hover:not(.active) {
+html.dark .segmented-btn:hover:not(.active):not(:disabled) {
   color: #f8fafc;
   background: rgba(255, 255, 255, 0.1);
 }
@@ -1340,6 +1345,16 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
             </div>
           </div>
 
+          <!-- Destino de almacenamiento -->
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <span class="text-xs font-medium text-[#527294]" data-i18n="uploadStorageLabel">Guardar en</span>
+            <div class="segmented-control-wrapper" role="group" aria-label="Almacenamiento de destino" data-i18n-aria="uploadStorageAria">
+              <button id="btn-storage-internal" type="button" aria-pressed="true" onclick="setUploadStorage('internal')" class="segmented-btn active" data-i18n="storageInternal">Interna</button>
+              <button id="btn-storage-external" type="button" aria-pressed="false" onclick="setUploadStorage('external')" class="segmented-btn" disabled data-i18n="storageMicrosd">MicroSD</button>
+            </div>
+            <span id="upload-storage-note" class="text-xs text-[#6f8eac]" data-i18n="storageLoading">Cargando almacenamiento…</span>
+          </div>
+
           <!-- Dropzone box matching exact classes -->
           <div id="dropzone" role="button" tabindex="0" aria-label="Zona de arrastre de archivos" data-i18n-aria="dropzoneAria"
                class="mt-6 flex min-h-[205px] cursor-pointer flex-col items-center justify-center rounded-[20px] border border-dashed border-[#92b8df] bg-white/45 text-center transition-all duration-300 hover:-translate-y-0.5 hover:scale-[1.01] hover:border-[#5da7ed] hover:bg-white/75 hover:shadow-lg">
@@ -1813,7 +1828,10 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
     let allMediaItems = [];
     let activeFilter = 'all';
     let activeUploadCategory = 'peliculas';
+    let activeUploadStorage = 'internal';
+    let availableStorages = [];
     let fileToDelete = null;
+    let fileToDeleteStorage = 'internal';
 
     let currentLang = (() => {
       try {
@@ -2039,7 +2057,16 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         dlnaStartingLabel: "Iniciando...",
         uptimeOnLocalNet: "{uptime} en red local",
         activeOnLocalNet: "Activo en red local",
-        ramActive: "Activo"
+        ramActive: "Activo",
+        uploadStorageLabel: "Guardar en",
+        uploadStorageAria: "Almacenamiento de destino",
+        storageInternal: "Interna",
+        storageMicrosd: "MicroSD",
+        storageLoading: "Cargando almacenamiento…",
+        storageFreeOn: "{free} GB libres en {label}",
+        storageMicrosdUnavailable: "MicroSD no disponible",
+        storageCardWithSd: "de {total} GB internos · SD: {sdFree} GB libres",
+        hwStorageWithSd: "{used} / {total} GB internos · SD: {sdFree} GB libres"
       },
       en: {
         navMedia: "Media Server",
@@ -2254,7 +2281,16 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         dlnaStartingLabel: "Starting...",
         uptimeOnLocalNet: "{uptime} on local network",
         activeOnLocalNet: "Active on local network",
-        ramActive: "Active"
+        ramActive: "Active",
+        uploadStorageLabel: "Save to",
+        uploadStorageAria: "Destination storage",
+        storageInternal: "Internal",
+        storageMicrosd: "MicroSD",
+        storageLoading: "Loading storage…",
+        storageFreeOn: "{free} GB free on {label}",
+        storageMicrosdUnavailable: "microSD unavailable",
+        storageCardWithSd: "of {total} GB internal · SD: {sdFree} GB free",
+        hwStorageWithSd: "{used} / {total} GB internal · SD: {sdFree} GB free"
       }
     };
 
@@ -2539,7 +2575,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
       }
 
       const servidorUploadUrl = `${window.location.origin}/api/upload`;
-      const url = `http://127.0.0.1:8095/api/convert?name=${encodeURIComponent(currentIncompatibleFile.name)}&category=${encodeURIComponent(activeUploadCategory)}&server_url=${encodeURIComponent(servidorUploadUrl)}`;
+      const url = `http://127.0.0.1:8095/api/convert?name=${encodeURIComponent(currentIncompatibleFile.name)}&category=${encodeURIComponent(activeUploadCategory)}&storage=${encodeURIComponent(activeUploadStorage)}&server_url=${encodeURIComponent(servidorUploadUrl)}`;
 
       fetch(url, {
         method: 'POST',
@@ -2642,7 +2678,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         fetch('/api/system').then(r => r.json()).then(d => populateHardwareModal(d)).catch(() => {});
         return;
       }
-      const { battery = {}, ram = {}, storage = {}, dlna_online = false, uptime = '--' } = metrics;
+      const { battery = {}, ram = {}, storage = {}, storages = [], dlna_online = false, uptime = '--' } = metrics;
 
       // Temperatura
       const tempEl = document.getElementById('hw-temp');
@@ -2694,7 +2730,16 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
           stBar.style.width = `${storage.percent_used}%`;
           stBar.style.setProperty('--hw-fill', colorDeNivel(storage.percent_used));
         }
-        if (stVal) stVal.textContent = `${storage.used_gb} / ${storage.total_gb} GB ${t('storageUsedLabel')}`;
+        if (stVal) {
+          const externalStorage = (storages || []).find(item => item.id === 'external');
+          stVal.textContent = externalStorage
+            ? t('hwStorageWithSd', {
+                used: storage.used_gb,
+                total: storage.total_gb,
+                sdFree: externalStorage.free_gb
+              })
+            : `${storage.used_gb} / ${storage.total_gb} GB ${t('storageUsedLabel')}`;
+        }
       }
 
       // DLNA
@@ -2731,6 +2776,48 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         btnPelis?.classList.remove('active');
         btnPelis?.setAttribute('aria-pressed', 'false');
       }
+    }
+
+    function updateUploadStorageNote() {
+      const note = document.getElementById('upload-storage-note');
+      if (!note) return;
+      const current = availableStorages.find(s => s.id === activeUploadStorage);
+      note.textContent = current
+        ? t('storageFreeOn', {
+            free: current.free_gb,
+            label: current.id === 'external' ? t('storageMicrosd') : t('storageInternal')
+          })
+        : '';
+    }
+
+    function setUploadStorage(storage) {
+      if (storage === 'external' && !availableStorages.some(s => s.id === 'external')) return;
+      activeUploadStorage = storage === 'external' ? 'external' : 'internal';
+      const btnInternal = document.getElementById('btn-storage-internal');
+      const btnExternal = document.getElementById('btn-storage-external');
+      const isInternal = activeUploadStorage === 'internal';
+      btnInternal?.classList.toggle('active', isInternal);
+      btnInternal?.setAttribute('aria-pressed', isInternal ? 'true' : 'false');
+      btnExternal?.classList.toggle('active', !isInternal);
+      btnExternal?.setAttribute('aria-pressed', !isInternal ? 'true' : 'false');
+      updateUploadStorageNote();
+    }
+
+    function updateUploadStorageOptions(storages) {
+      const hadExternal = availableStorages.some(s => s.id === 'external');
+      availableStorages = Array.isArray(storages) ? storages : [];
+      const external = availableStorages.find(s => s.id === 'external');
+      const externalBtn = document.getElementById('btn-storage-external');
+      if (externalBtn) {
+        externalBtn.disabled = !external;
+        externalBtn.title = external
+          ? t('storageFreeOn', { free: external.free_gb, label: t('storageMicrosd') })
+          : t('storageMicrosdUnavailable');
+      }
+      if (!external && activeUploadStorage === 'external') activeUploadStorage = 'internal';
+      setUploadStorage(activeUploadStorage);
+      // Si la SD aparece o desaparece en caliente, refrescar la biblioteca.
+      if (hadExternal !== Boolean(external)) fetchAllMedia();
     }
 
     // Fetch and render Media Items
@@ -2845,6 +2932,8 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         const dateLocale = currentLang === 'es' ? 'es-ES' : 'en-US';
         const dateStr = new Date(item.mtime * 1000).toLocaleDateString(dateLocale, { month: 'short', day: 'numeric', year: 'numeric' });
         const ext = item.filename.split('.').pop().toUpperCase();
+        const storageId = item.storage || 'internal';
+        const storageLabel = storageId === 'external' ? t('storageMicrosd') : t('storageInternal');
 
         let coverHtml = `
           <div class="flex size-14 sm:size-16 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-100 to-indigo-100 dark:from-white/10 dark:to-white/5 text-[#176fda] shadow-sm border border-white/50">
@@ -2853,7 +2942,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
 
         if (item.has_cover && item.cover_path) {
           coverHtml = `
-            <img src="/api/cover?path=${encodeURIComponent(item.cover_path)}" 
+            <img src="/api/cover?path=${encodeURIComponent(item.cover_path)}&storage=${encodeURIComponent(storageId)}"
                  alt="${item.clean_title}" 
                  loading="lazy" 
                  class="size-14 sm:size-16 shrink-0 rounded-2xl object-cover shadow-sm border border-white/60 dark:border-white/20">`;
@@ -2868,6 +2957,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
                   <h4 class="lib-title" title="${item.clean_title}">${item.clean_title}</h4>
                   <span class="lib-tag ${typeBadgeClass}">${typeLabel}</span>
                   <span class="lib-tag lib-tag--mono">${ext}</span>
+                  <span class="lib-tag lib-tag--mono">${storageLabel}</span>
                 </div>
                 <p class="lib-filename" title="${item.filename}">${item.filename}</p>
                 <div class="lib-meta" title="${item.rel_path}">
@@ -2875,49 +2965,49 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
                   <span class="lib-meta-sep">·</span>
                   <span>${dateStr}</span>
                   <span class="lib-meta-sep">·</span>
-                  <span class="lib-meta-path">~/media/${item.rel_path}</span>
+                  <span class="lib-meta-path">${storageLabel} · ${item.rel_path}</span>
                 </div>
               </div>
             </div>
 
             <!-- Action buttons toolbar -->
             <div class="lib-actions">
-              <button onclick="playMedia('${item.rel_path}', '${item.clean_title.replace(/'/g, "\\'")}')" 
+              <button onclick="playMedia('${item.rel_path}', '${item.clean_title.replace(/'/g, "\\'")}', '${storageId}')"
                       class="flex items-center gap-1 rounded-xl bg-blue-100 dark:bg-blue-900/50 px-3 py-1.5 text-xs font-semibold text-[#176fda] dark:text-blue-300 hover:bg-blue-200 transition cursor-pointer" aria-label="${t('tipPlay')}" data-tip="${t('tipPlay')}">
                 <svg class="size-3.5 fill-current" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
                 <span>${t('btnPlay')}</span>
               </button>
 
-              <button onclick="promptRenameMedia('${item.rel_path}', '${item.filename.replace(/'/g, "\\'")}')" 
+              <button onclick="promptRenameMedia('${item.rel_path}', '${item.filename.replace(/'/g, "\\'")}', '${storageId}')"
                       class="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 transition cursor-pointer" aria-label="${t('tipRename')}" data-tip="${t('tipRename')}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
                 <span class="hidden sm:inline">${t('btnRename')}</span>
               </button>
 
-              <button onclick="moveMedia('${item.rel_path}', '${otherCat}')" 
+              <button onclick="moveMedia('${item.rel_path}', '${otherCat}', '${storageId}')"
                       class="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 transition cursor-pointer" aria-label="${t('btnMoveTo', { cat: otherCatTarget })}" data-tip="${t('btnMoveTo', { cat: otherCatTarget })}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/></svg>
                 <span class="hidden sm:inline">${t('btnMoveTo', { cat: otherCatTarget })}</span>
               </button>
 
-              <button onclick="copyMedia('${item.rel_path}', '${otherCat}')" 
+              <button onclick="copyMedia('${item.rel_path}', '${otherCat}', '${storageId}')"
                       class="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 transition cursor-pointer" aria-label="${t('btnCopyTo', { cat: otherCatTarget })}" data-tip="${t('btnCopyTo', { cat: otherCatTarget })}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
                 <span class="hidden sm:inline">${t('btnCopyTo', { cat: otherCatTarget })}</span>
               </button>
 
-              <button onclick="refreshCover('${item.rel_path}')" 
+              <button onclick="refreshCover('${item.rel_path}', '${storageId}')"
                       class="flex items-center gap-1 rounded-xl bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-100 transition cursor-pointer" aria-label="${t('tipRefreshCover')}" data-tip="${t('tipRefreshCover')}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
                 <span class="hidden sm:inline">${t('btnCover')}</span>
               </button>
 
-              <a href="/api/stream?path=${encodeURIComponent(item.rel_path)}" download="${item.filename}" 
+              <a href="/api/stream?path=${encodeURIComponent(item.rel_path)}&storage=${encodeURIComponent(storageId)}" download="${item.filename}"
                  class="flex items-center justify-center size-8 rounded-xl bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 transition cursor-pointer" aria-label="${t('tipDownload')}" data-tip="${t('tipDownload')}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
               </a>
 
-              <button onclick="promptDelete('${item.rel_path}', '${item.filename.replace(/'/g, "\\'")}')" 
+              <button onclick="promptDelete('${item.rel_path}', '${item.filename.replace(/'/g, "\\'")}', '${storageId}')"
                       class="flex items-center justify-center size-8 rounded-xl bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 hover:bg-red-100 transition cursor-pointer" aria-label="${t('tipDelete')}" data-tip="${t('tipDelete')}">
                 <svg class="size-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
               </button>
@@ -2928,14 +3018,14 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
     }
 
     // Métodos de gestión de archivos
-    async function promptRenameMedia(rel_path, old_name) {
+    async function promptRenameMedia(rel_path, old_name, storage = 'internal') {
       const new_name = prompt(t('promptRename'), old_name);
       if (!new_name || new_name.trim() === '' || new_name.trim() === old_name) return;
       try {
         const res = await fetch('/api/media/rename', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: rel_path, new_name: new_name.trim() })
+          body: JSON.stringify({ path: rel_path, new_name: new_name.trim(), storage: storage })
         });
         const data = await res.json();
         if (res.ok) {
@@ -2948,14 +3038,14 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
       }
     }
 
-    async function moveMedia(rel_path, destination) {
+    async function moveMedia(rel_path, destination, storage = 'internal') {
       const label = destination === 'series' ? t('seriesCategory') : t('moviesCategory');
       if (!confirm(t('confirmMove', { cat: label }))) return;
       try {
         const res = await fetch('/api/media/move', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: rel_path, destination: destination })
+          body: JSON.stringify({ path: rel_path, destination: destination, storage: storage })
         });
         const data = await res.json();
         if (res.ok) {
@@ -2968,14 +3058,14 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
       }
     }
 
-    async function copyMedia(rel_path, destination) {
+    async function copyMedia(rel_path, destination, storage = 'internal') {
       const label = destination === 'series' ? t('seriesCategory') : t('moviesCategory');
       if (!confirm(t('confirmCopy', { cat: label }))) return;
       try {
         const res = await fetch('/api/media/copy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: rel_path, destination: destination })
+          body: JSON.stringify({ path: rel_path, destination: destination, storage: storage })
         });
         const data = await res.json();
         if (res.ok) {
@@ -2988,12 +3078,12 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
       }
     }
 
-    async function refreshCover(rel_path) {
+    async function refreshCover(rel_path, storage = 'internal') {
       try {
         const res = await fetch('/api/media/cover', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: rel_path })
+          body: JSON.stringify({ path: rel_path, storage: storage })
         });
         if (res.ok) {
           alert(t('coverSearching'));
@@ -3021,6 +3111,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         const res = await fetch('/api/system');
         if (!res.ok) return;
         const data = await res.json();
+        updateUploadStorageOptions(data.storages || []);
 
         // 1. Battery
         if (data.battery) {
@@ -3070,10 +3161,15 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         // 3. Storage
         if (data.storage) {
           const s = data.storage;
+          const externalStorage = (data.storages || []).find(item => item.id === 'external');
           const usedEl = document.getElementById('stat-storage-used');
           const totalEl = document.getElementById('stat-storage-total');
           if (usedEl) usedEl.textContent = `${s.used_gb} GB`;
-          if (totalEl) totalEl.textContent = t('statStorageTotal', { total: s.total_gb, free: s.free_gb });
+          if (totalEl) {
+            totalEl.textContent = externalStorage
+              ? t('storageCardWithSd', { total: s.total_gb, sdFree: externalStorage.free_gb })
+              : t('statStorageTotal', { total: s.total_gb, free: s.free_gb });
+          }
         }
 
         // 4. RAM
@@ -3126,14 +3222,14 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
     }
 
     // Video Player Modal
-    function playMedia(relPath, title) {
+    function playMedia(relPath, title, storage = 'internal') {
       const modal = document.getElementById('video-modal');
       const player = document.getElementById('html-video-player');
       const titleEl = document.getElementById('modal-video-title');
       if (!modal || !player) return;
 
       titleEl.textContent = title;
-      player.src = `/api/stream?path=${encodeURIComponent(relPath)}`;
+      player.src = `/api/stream?path=${encodeURIComponent(relPath)}&storage=${encodeURIComponent(storage)}`;
       modal.classList.remove('hidden');
       modal.classList.add('flex');
       player.play().catch(() => {});
@@ -3153,8 +3249,9 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
     }
 
     // Delete Modal
-    function promptDelete(relPath, filename) {
+    function promptDelete(relPath, filename, storage = 'internal') {
       fileToDelete = relPath;
+      fileToDeleteStorage = storage;
       const fnEl = document.getElementById('delete-modal-filename');
       if (fnEl) fnEl.textContent = filename;
       const modal = document.getElementById('delete-modal');
@@ -3164,6 +3261,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
 
     function closeDeleteModal() {
       fileToDelete = null;
+      fileToDeleteStorage = 'internal';
       const modal = document.getElementById('delete-modal');
       modal?.classList.add('hidden');
       modal?.classList.remove('flex');
@@ -3172,7 +3270,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
     document.getElementById('btn-confirm-delete')?.addEventListener('click', async () => {
       if (!fileToDelete) return;
       try {
-        const res = await fetch(`/api/media?path=${encodeURIComponent(fileToDelete)}`, { method: 'DELETE' });
+        const res = await fetch(`/api/media?path=${encodeURIComponent(fileToDelete)}&storage=${encodeURIComponent(fileToDeleteStorage)}`, { method: 'DELETE' });
         if (res.ok) {
           closeDeleteModal();
           fetchAllMedia();
@@ -3201,7 +3299,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         this.container.classList.add('hidden');
       }
 
-      addFiles(files, category) {
+      addFiles(files, category, storage) {
         if (!files || files.length === 0) return;
         const validExts = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.ts'];
         let hasValid = false;
@@ -3218,6 +3316,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
             id: 'up_' + Math.random().toString(36).substring(2, 9),
             file: file,
             category: category || activeUploadCategory || 'peliculas',
+            storage: storage || activeUploadStorage || 'internal',
             status: 'pending',
             xhr: null,
             stallTimer: null
@@ -3242,6 +3341,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
             <div class="flex items-center gap-2 min-w-0">
               <span class="truncate font-semibold max-w-[160px] sm:max-w-xs" title="${item.file.name}">${item.file.name}</span>
               <span class="rounded bg-blue-100 dark:bg-blue-900/60 text-[#176fda] dark:text-blue-300 px-1.5 py-0.5 text-[10px] font-bold uppercase">${item.category}</span>
+              <span class="rounded bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-slate-300 px-1.5 py-0.5 text-[10px] font-bold uppercase">${item.storage === 'external' ? t('storageMicrosd') : t('storageInternal')}</span>
             </div>
             
             <!-- Controls and status badge -->
@@ -3357,7 +3457,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
         // Feedback inmediato al usuario
         if (statusEl) statusEl.textContent = t('queueStarting');
 
-        const uploadUrl = `/api/upload?name=${encodeURIComponent(item.file.name)}&filename=${encodeURIComponent(item.file.name)}&category=${encodeURIComponent(item.category || 'peliculas')}`;
+        const uploadUrl = `/api/upload?name=${encodeURIComponent(item.file.name)}&filename=${encodeURIComponent(item.file.name)}&category=${encodeURIComponent(item.category || 'peliculas')}&storage=${encodeURIComponent(item.storage || 'internal')}`;
 
         const xhr = new XMLHttpRequest();
         item.xhr = xhr;
@@ -3460,7 +3560,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
             openIncompatibleModal(incompatible[0]);
           }
           if (compatible.length > 0) {
-            uploadManager.addFiles(compatible, activeUploadCategory);
+            uploadManager.addFiles(compatible, activeUploadCategory, activeUploadStorage);
           }
         }
       });
@@ -3479,7 +3579,7 @@ html.dark #upload-queue-container::-webkit-scrollbar-thumb {
           openIncompatibleModal(incompatible[0]);
         }
         if (compatible.length > 0) {
-          uploadManager.addFiles(compatible, activeUploadCategory);
+          uploadManager.addFiles(compatible, activeUploadCategory, activeUploadStorage);
         }
       });
     }

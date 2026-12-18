@@ -96,33 +96,41 @@ lo blinda (`test_upload_queue_marks_status_before_abort`).
 Todas las respuestas son JSON salvo las de fichero (`/api/cover`, `/api/stream`) y el propio
 panel. El servidor habla **HTTP/1.0**, así que **no admite `Transfer-Encoding: chunked`**.
 
+### Dos almacenamientos
+
+`internal` es `~/media`; `external` es la microSD, descubierta desde los enlaces
+`~/storage/external-*` que crea `termux-setup-storage` al conceder el permiso de
+almacenamiento. Si la SD no está disponible, sólo se usa `internal`. Los endpoints de
+ficheros aceptan `storage=internal` (valor por defecto) o `storage=external`; los POST lo
+reciben en el cuerpo JSON. Las rutas siguen siendo relativas a la raíz de su almacenamiento.
+
 ### `GET`
 
 | Ruta | Devuelve |
 |---|---|
 | `/` · `/index.html` | El panel |
 | `/favicon.ico` · `/favicon.svg` | Icono SVG embebido |
-| `/api/media` | Lista de vídeos: `filename`, `clean_title`, `category`, `rel_path`, `size_bytes`, `size_formatted`, `mtime`, `has_cover`, `cover_path` |
-| `/api/storage` | `total_gb`, `used_gb`, `free_gb`, `percent_used` |
-| `/api/system` | `storage`, `battery`, `ram`, `dlna_online`, `uptime` |
-| `/api/cover?path=` | Imagen de la carátula |
-| `/api/stream?path=` | Vídeo con soporte de `Range` (HTTP 206) para poder saltar en la reproducción |
+| `/api/media` | Lista de vídeos: `filename`, `clean_title`, `category`, `storage`, `storage_label`, `rel_path`, `size_bytes`, `size_formatted`, `mtime`, `has_cover`, `cover_path` |
+| `/api/storage` | `total_gb`, `used_gb`, `free_gb`, `percent_used` (internos) y `storages`: lista con `id`, `label` y las mismas métricas por almacenamiento |
+| `/api/system` | `storage` (interno), `storages`, `battery`, `ram`, `dlna_online`, `uptime` |
+| `/api/cover?path=&storage=` | Imagen de la carátula |
+| `/api/stream?path=&storage=` | Vídeo con soporte de `Range` (HTTP 206) para poder saltar en la reproducción |
 
 ### `POST`
 
 | Ruta | Cuerpo | Hace |
 |---|---|---|
-| `/api/upload?name=&category=` | **Bytes crudos** del vídeo | Guarda el archivo por bloques de 64 KB y lanza la búsqueda de carátula en segundo plano |
-| `/api/media/rename` | `{path, new_name}` | Renombra el vídeo y su `.jpg` |
-| `/api/media/move` | `{path, destination}` | Mueve entre `peliculas` y `series` |
-| `/api/media/copy` | `{path, destination}` | Copia entre categorías (sufijo `_copia` si ya existe) |
-| `/api/media/cover` | `{path}` | Relanza la búsqueda de carátula oficial |
+| `/api/upload?name=&category=&storage=` | **Bytes crudos** del vídeo | Guarda el archivo por bloques de 64 KB y lanza la búsqueda de carátula en segundo plano |
+| `/api/media/rename` | `{path, new_name, storage?}` | Renombra el vídeo y su `.jpg` |
+| `/api/media/move` | `{path, destination, storage?}` | Mueve entre `peliculas` y `series` |
+| `/api/media/copy` | `{path, destination, storage?}` | Copia entre categorías (sufijo `_copia` si ya existe) |
+| `/api/media/cover` | `{path, storage?}` | Relanza la búsqueda de carátula oficial |
 
 ### `DELETE`
 
 | Ruta | Hace |
 |---|---|
-| `/api/media?path=` | Borra el vídeo y su carátula |
+| `/api/media?path=&storage=` | Borra el vídeo y su carátula |
 
 ### Códigos de `/api/upload`
 
@@ -249,7 +257,8 @@ PORT=8090 python3 media_server/dashboard_server.py
 
 Abre `http://localhost:8090`. Ojo: crea `~/media/peliculas` y `~/media/series` si no existen.
 Para probar sin tocar tu `~/media`, arranca el servidor desde un script propio que sobrescriba
-`MEDIA_ROOT`, `PELICULAS_DIR` y `SERIES_DIR` antes de llamar a `run_server()`.
+`MEDIA_ROOT` antes de llamar a `run_server()`. Puedes simular la SD apuntando
+`ANDROID_EXTERNAL_MEDIA_ROOT` a otra carpeta.
 
 Tests:
 

@@ -1,14 +1,18 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# ==============================================================================
-# SCRIPT DE AUTO-ARRANQUE PERSISTENTE (Termux:Boot)
-# ==============================================================================
-# Se ejecuta automáticamente al reiniciar o encender el dispositivo Android.
+# Auto-arranque/recuperación de servicios en ~/.termux/boot/start-services.sh.
+# Es idempotente: lo llama Termux:Boot al arrancar y también el respaldo de
+# termux-job-scheduler, que puede repetirlo cada 15 minutos.
+export PATH="/data/data/com.termux/files/usr/bin:$PATH"
 
-# 1. Bloqueo de suspensión para mantener la CPU activa con la pantalla apagada
 termux-wake-lock
 
-# 2. Iniciar servidor SSH seguro
-sshd
+if ! pgrep -x sshd >/dev/null 2>&1; then
+    sshd
+fi
 
-# 3. Resucitar todos los procesos gestionados por PM2 (Hermes, DLNA, Dashboard)
-pm2 resurrect
+if ! pm2 describe hermes >/dev/null 2>&1; then
+    pm2 resurrect
+fi
+
+printf '%s servicios comprobados\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
+    >> "$HOME/.termux/boot/start-services.log"

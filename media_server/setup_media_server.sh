@@ -37,6 +37,24 @@ if [ -f "$SCRIPT_DIR/minidlna.conf" ]; then
     echo "[✓] Configuración copiada a $CONFIG_DIR/minidlna.conf"
 fi
 
+# 4b. Añadir la microSD a MiniDLNA si Termux ya tiene acceso a ella.
+# Termux crea ~/storage/external-N al conceder el permiso de almacenamiento.
+# Desde ese enlace (Android/data/com.termux/files) se sube cuatro niveles
+# hasta la raíz UUID de la tarjeta.
+for SD_LINK in "$HOME"/storage/external-*; do
+    [ -L "$SD_LINK" ] || continue
+    SD_ROOT="$(cd -P "$SD_LINK/../../../.." 2>/dev/null && pwd -P)" || continue
+    case "${SD_ROOT##*/}" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]-[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) continue ;;
+    esac
+    SD_MEDIA_DIR="$SD_ROOT/media"
+    mkdir -p "$SD_MEDIA_DIR/peliculas" "$SD_MEDIA_DIR/series"
+    printf '\n# MicroSD detectada durante la instalación\nmedia_dir=V,%s\nmedia_dir=V,%s\n' \
+        "$SD_MEDIA_DIR/peliculas" "$SD_MEDIA_DIR/series" >> "$CONFIG_DIR/minidlna.conf"
+    echo "[✓] MicroSD añadida a MiniDLNA: $SD_MEDIA_DIR"
+done
+
 # 5. Copiar script de carátulas
 if [ -f "$SCRIPT_DIR/fetch_cover.py" ]; then
     cp "$SCRIPT_DIR/fetch_cover.py" "$MEDIA_DIR/fetch_cover.py"

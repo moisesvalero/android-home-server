@@ -36,6 +36,7 @@ Una vez desplegado en el móvil, abre en tu navegador favorito (Safari, Chrome, 
 - **Carátulas automáticas en HD:** Al terminar la subida, busca y asocia el póster oficial en alta definición desde IMDb y TVMaze.
 - **Reproductor HTML5 Integrado:** Previsualiza el contenido directamente en el navegador con streaming por rangos (HTTP 206 `Range`).
 - **Gestión rápida:** Renombrar, mover o eliminar con un clic para liberar espacio en disco.
+- **Memoria interna + microSD:** si Termux tiene permiso de almacenamiento y hay una tarjeta insertada, la biblioteca y MiniDLNA usan ambas a la vez. El selector «Guardar en» elige el destino de las subidas y cada ficha indica si está en la memoria Interna o en la MicroSD.
 
 ---
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import sys
 import os
 import json
+import re
 import shutil
 import tempfile
 import errno
@@ -24,15 +25,13 @@ import urllib.parse
 import subprocess
 from pathlib import Path
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # Rutas del entorno (se adaptan si se ejecutan en Termux o localmente en Mac)
 HOME_DIR = Path.home()
 TERMUX_HOME = Path("/data/data/com.termux/files/home")
 MEDIA_ROOT = (TERMUX_HOME / "media" if TERMUX_HOME.exists() else HOME_DIR / "media").resolve()
 
-PELICULAS_DIR = (MEDIA_ROOT / "peliculas").resolve()
-SERIES_DIR = (MEDIA_ROOT / "series").resolve()
 FETCH_COVER_SCRIPT = (MEDIA_ROOT / "fetch_cover.py").resolve()
 
 # En caso de que se ejecute en el repo
@@ -44,6 +43,108 @@ if not DASHBOARD_HTML.exists():
 # Extensiones reconocidas de vídeo e imagen
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+INTERNAL_STORAGE_ID = "internal"
+EXTERNAL_STORAGE_ID = "external"
+STORAGE_LABELS = {INTERNAL_STORAGE_ID: "Interna", EXTERNAL_STORAGE_ID: "MicroSD"}
+EXTERNAL_VOLUME_UUID_RE = re.compile(r"^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$")
+EXTERNAL_MEDIA_DIRNAME = "media"
+
+
+def get_external_media_root() -> Optional[Path]:
+    """Localiza la carpeta media de la microSD a partir de los enlaces de Termux.
+
+    Termux no puede listar /storage (sólo puede atravesarlo), pero
+    `termux-setup-storage` deja en ~/storage/external-N un enlace al directorio
+    Android/data de la app dentro del volumen. Subimos desde ese enlace hasta
+    la raíz del volumen (su nombre es el UUID de la tarjeta) y usamos su
+    subcarpeta media/, hermana de las carpetas internas películas y series.
+    """
+    configured = os.environ.get("ANDROID_EXTERNAL_MEDIA_ROOT")
+    if configured:
+        candidate = Path(configured).expanduser().resolve()
+        return candidate if candidate.is_dir() else None
+
+    storage_links = HOME_DIR / "storage"
+    try:
+        links = sorted(
+            list(storage_links.glob("external-*")) +
+            list(storage_links.glob("media-*"))
+        )
+    except OSError:
+        return None
+
+    for link in links:
+        try:
+            resolved = link.resolve(strict=False)
+        except (OSError, RuntimeError):
+
+            continue
+        for parent in resolved.parents:
+            if EXTERNAL_VOLUME_UUID_RE.fullmatch(parent.name) and parent.is_dir():
+                return parent / EXTERNAL_MEDIA_DIRNAME
+    return None
+
+
+def get_media_roots() -> Dict[str, Path]:
+    """Raíces de medios disponibles: la interna siempre y la SD si está montada."""
+    roots: Dict[str, Path] = {INTERNAL_STORAGE_ID: MEDIA_ROOT}
+    external_root = get_external_media_root()
+    if external_root is not None:
+        roots[EXTERNAL_STORAGE_ID] = external_root
+    return roots
+
+
+def resolve_media_file(storage_id: str, rel_path: str) -> Optional[Path]:
+    """Resuelve una ruta relativa y sólo la acepta dentro de películas o series."""
+    root = get_media_roots().get(storage_id)
+    if root is None:
+        return None
+    target = (root / rel_path).resolve()
+    if target.is_relative_to(root / "peliculas") or target.is_relative_to(root / "series"):
+        return target
+    return None
+
+
+def _storage_usage(path: Path) -> Dict[str, float]:
+    total_b, used_b, free_b = shutil.disk_usage(str(path))
+    return {
+        "total_gb": round(total_b / (1024 ** 3), 1),
+        "used_gb": round(used_b / (1024 ** 3), 1),
+        "free_gb": round(free_b / (1024 ** 3), 1),
+        "percent_used": round((used_b / total_b) * 100, 1) if total_b > 0 else 0.0,
+    }
+
+
+def _ensure_storage_directories(root: Path) -> None:
+    (root / "peliculas").mkdir(parents=True, exist_ok=True)
+    (root / "series").mkdir(parents=True, exist_ok=True)
+
+
+def get_storage_metrics_list() -> List[Dict[str, Any]]:
+    """Uso de cada almacenamiento disponible, para la tarjeta y el panel."""
+    entries: List[Dict[str, Any]] = []
+    for storage_id, root in get_media_roots().items():
+        # Una SD insertada después de arrancar aún no tiene nuestro árbol
+        # media/peliculas|series. Crearlo aquí la hace disponible en caliente.
+        if not root.exists():
+            try:
+                _ensure_storage_directories(root)
+            except OSError:
+                continue
+        path = root if root.exists() else (HOME_DIR if storage_id == INTERNAL_STORAGE_ID else None)
+        if path is None:
+            continue
+        try:
+            usage = _storage_usage(path)
+        except OSError:
+            continue
+        entries.append({
+            "id": storage_id,
+            "label": STORAGE_LABELS.get(storage_id, storage_id),
+            **usage,
+        })
+    return entries
 
 
 def format_bytes(size: int) -> str:
@@ -59,13 +160,7 @@ def get_system_metrics() -> Dict[str, Any]:
     """Recopila métricas reales de hardware: Batería (termux), RAM (psutil), almacenamiento y DLNA."""
     # 1. Almacenamiento
     try:
-        total_b, used_b, free_b = shutil.disk_usage(str(MEDIA_ROOT if MEDIA_ROOT.exists() else HOME_DIR))
-        storage = {
-            "total_gb": round(total_b / (1024 ** 3), 1),
-            "used_gb": round(used_b / (1024 ** 3), 1),
-            "free_gb": round(free_b / (1024 ** 3), 1),
-            "percent_used": round((used_b / total_b) * 100, 1) if total_b > 0 else 0.0
-        }
+        storage = _storage_usage(MEDIA_ROOT if MEDIA_ROOT.exists() else HOME_DIR)
     except Exception:
         storage = {"total_gb": 0.0, "used_gb": 0.0, "free_gb": 0.0, "percent_used": 0.0}
 
@@ -136,6 +231,7 @@ def get_system_metrics() -> Dict[str, Any]:
 
     return {
         "storage": storage,
+        "storages": get_storage_metrics_list(),
         "battery": battery,
         "ram": ram,
         "dlna_online": dlna_online,
@@ -160,7 +256,7 @@ def publish_file(source: Path, destination: Path, *, copy=False, staged=False):
             link(source, destination)
             return
         except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS):
                 raise
     if staged:
         # Termux puede carecer de os.link. Reservar el nombre antes de
@@ -194,16 +290,17 @@ def transfer_video(source: Path, destination: Path, *, copy=False):
         raise FileExistsError(new_cover)
     if transfer_cover:
         publish_file(cover, new_cover, copy=copy)
-    move_directly = not copy and getattr(os, "link", None) is None
     try:
-        publish_file(source, destination, copy=copy, staged=move_directly)
+        # En Android/FUSE os.link existe pero suele devolver EPERM. Con staged
+        # activo, publish_file reserva el destino y hace os.replace, sin copiar
+        # el vídeo entero cuando mover/renombrar cae fuera de ext4.
+        publish_file(source, destination, copy=copy, staged=not copy)
     except OSError:
         if transfer_cover:
             new_cover.unlink(missing_ok=True)
         raise
     if not copy:
-        if not move_directly:
-            source.unlink()
+        source.unlink(missing_ok=True)
         if transfer_cover:
             cover.unlink()
 
@@ -266,13 +363,8 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/storage":
             try:
                 # shutil.disk_usage es nativo en Python estándar
-                total, used, free = shutil.disk_usage(str(MEDIA_ROOT if MEDIA_ROOT.exists() else HOME_DIR))
-                self._send_json({
-                    "total_gb": total / (1024 ** 3),
-                    "used_gb": used / (1024 ** 3),
-                    "free_gb": free / (1024 ** 3),
-                    "percent_used": (used / total) * 100 if total > 0 else 0
-                })
+                storage = _storage_usage(MEDIA_ROOT if MEDIA_ROOT.exists() else HOME_DIR)
+                self._send_json({**storage, "storages": get_storage_metrics_list()})
             except Exception as e:
                 self._send_error_json(f"Error consultando almacenamiento: {e}", 500)
             return
@@ -286,44 +378,48 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/media":
             items: List[Dict[str, Any]] = []
 
-            for category, cat_dir in [("peliculas", PELICULAS_DIR), ("series", SERIES_DIR)]:
-                if not cat_dir.exists():
-                    continue
+            for storage_id, storage_root in get_media_roots().items():
+                for category in ("peliculas", "series"):
+                    cat_dir = storage_root / category
+                    if not cat_dir.exists():
+                        continue
 
-                for root, _, files in os.walk(cat_dir):
-                    root_path = Path(root)
-                    for f in files:
-                        file_path = root_path / f
-                        if file_path.suffix.lower() in VIDEO_EXTS:
-                            stat = file_path.stat()
-                            
-                            # Comprobar si existe carátula específica o de carpeta
-                            cover_file = file_path.with_suffix(".jpg")
-                            folder_cover = root_path / "cover.jpg"
-                            
-                            has_cover = False
-                            cover_rel = ""
-                            if cover_file.exists():
-                                has_cover = True
-                                cover_rel = str(cover_file.relative_to(MEDIA_ROOT))
-                            elif folder_cover.exists():
-                                has_cover = True
-                                cover_rel = str(folder_cover.relative_to(MEDIA_ROOT))
+                    for root, _, files in os.walk(cat_dir):
+                        root_path = Path(root)
+                        for f in files:
+                            file_path = root_path / f
+                            if file_path.suffix.lower() in VIDEO_EXTS:
+                                stat = file_path.stat()
 
-                            # Generar título limpio (usando helper o regex)
-                            clean_title = file_path.stem.replace(".", " ").replace("_", " ")
-                            
-                            items.append({
-                                "filename": file_path.name,
-                                "clean_title": clean_title,
-                                "category": category,
-                                "rel_path": str(file_path.relative_to(MEDIA_ROOT)),
-                                "size_bytes": stat.st_size,
-                                "size_formatted": format_bytes(stat.st_size),
-                                "mtime": stat.st_mtime,
-                                "has_cover": has_cover,
-                                "cover_path": cover_rel
-                            })
+                                # Comprobar si existe carátula específica o de carpeta
+                                cover_file = file_path.with_suffix(".jpg")
+                                folder_cover = root_path / "cover.jpg"
+
+                                has_cover = False
+                                cover_rel = ""
+                                if cover_file.exists():
+                                    has_cover = True
+                                    cover_rel = str(cover_file.relative_to(storage_root))
+                                elif folder_cover.exists():
+                                    has_cover = True
+                                    cover_rel = str(folder_cover.relative_to(storage_root))
+
+                                # Generar título limpio (usando helper o regex)
+                                clean_title = file_path.stem.replace(".", " ").replace("_", " ")
+
+                                items.append({
+                                    "filename": file_path.name,
+                                    "clean_title": clean_title,
+                                    "category": category,
+                                    "storage": storage_id,
+                                    "storage_label": STORAGE_LABELS.get(storage_id, storage_id),
+                                    "rel_path": str(file_path.relative_to(storage_root)),
+                                    "size_bytes": stat.st_size,
+                                    "size_formatted": format_bytes(stat.st_size),
+                                    "mtime": stat.st_mtime,
+                                    "has_cover": has_cover,
+                                    "cover_path": cover_rel
+                                })
 
             # Ordenar del más reciente al más antiguo
             items.sort(key=lambda x: x["mtime"], reverse=True)
@@ -344,14 +440,15 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         # 4. API: Servir carátula local
         if path == "/api/cover":
             target_rel = query.get("path", [""])[0]
+            storage_id = (query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
             if not target_rel:
                 self.send_error(400, "Falta parámetro path.")
                 return
 
             try:
                 # Prevenir path traversal e inspección de archivos no autorizados
-                target_file = (MEDIA_ROOT / target_rel).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                target_file = resolve_media_file(storage_id, target_rel)
+                if target_file is None:
                     self.send_error(403, "Acceso denegado.")
                     return
                 if not target_file.is_file() or target_file.suffix.lower() not in IMAGE_EXTS:
@@ -373,13 +470,14 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         # 5. API: Streaming de vídeo en navegador (HTTP 206 Partial Content)
         if path == "/api/stream":
             target_rel = query.get("path", [""])[0]
+            storage_id = (query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
             if not target_rel:
                 self.send_error(400, "Falta parámetro path.")
                 return
 
             try:
-                target_file = (MEDIA_ROOT / target_rel).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                target_file = resolve_media_file(storage_id, target_rel)
+                if target_file is None:
                     self.send_error(403, "Acceso denegado.")
                     return
                 if not target_file.is_file() or target_file.suffix.lower() not in VIDEO_EXTS:
@@ -454,6 +552,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/upload":
             raw_name = query.get("name", [""])[0] or query.get("filename", [""])[0]
             category = query.get("category", ["peliculas"])[0]
+            storage_id = (query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
 
             if not raw_name:
                 self._send_error_json("Nombre de archivo no especificado.", 400)
@@ -473,8 +572,17 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 self._send_error_json("El formato .avi (DivX/Xvid) no es compatible con la Smart TV Samsung. Conviértelo a MP4 con el botón mágico.", 400)
                 return
 
-            target_dir = SERIES_DIR if category == "series" else PELICULAS_DIR
-            target_dir.mkdir(parents=True, exist_ok=True)
+            storage_root = get_media_roots().get(storage_id)
+            if storage_root is None:
+                self._send_error_json("Almacenamiento no disponible.", 400)
+                return
+
+            target_dir = (storage_root / ("series" if category == "series" else "peliculas")).resolve()
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self._send_error_json(f"No se pudo preparar el almacenamiento de destino: {e}", 500)
+                return
             target_file = (target_dir / safe_name).resolve()
 
             # Verificación de confinamiento en target_dir
@@ -515,7 +623,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            print(f"[*] Recibiendo subida: '{safe_name}' ({format_bytes(content_length)}) en {category}...")
+            print(f"[*] Recibiendo subida: '{safe_name}' ({format_bytes(content_length)}) en {category} ({storage_id})...")
 
             # Timeout acotado a la recepción del cuerpo de la subida
             try:
@@ -584,7 +692,12 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     print(f"[!] No se pudo invocar fetch_cover: {e}", file=sys.stderr)
 
             try:
-                self._send_json({"status": "ok", "filename": safe_name, "category": category})
+                self._send_json({
+                    "status": "ok",
+                    "filename": safe_name,
+                    "category": category,
+                    "storage": storage_id,
+                })
             except Exception:
                 pass  # El archivo ya está guardado; la conexión se cerró al responder
             return
@@ -594,6 +707,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             rel_path = body.get("path") or query.get("path", [""])[0]
             new_name = body.get("new_name") or query.get("new_name", [""])[0]
+            storage_id = str(body.get("storage") or query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
 
             if not rel_path or not new_name:
                 self._send_error_json("Parámetros 'path' y 'new_name' requeridos.", 400)
@@ -609,8 +723,9 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                target_file = (MEDIA_ROOT / rel_path).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                storage_root = get_media_roots().get(storage_id)
+                target_file = resolve_media_file(storage_id, rel_path)
+                if storage_root is None or target_file is None:
                     self._send_error_json("Acceso denegado.", 403)
                     return
 
@@ -619,7 +734,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     return
 
                 dest_file = (target_file.parent / safe_new_name).resolve()
-                if not (dest_file.is_relative_to(PELICULAS_DIR) or dest_file.is_relative_to(SERIES_DIR)):
+                if not (dest_file.is_relative_to(storage_root / "peliculas") or dest_file.is_relative_to(storage_root / "series")):
                     self._send_error_json("Acceso denegado a destino.", 403)
                     return
 
@@ -633,8 +748,9 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({
                     "status": "ok",
                     "old_path": rel_path,
-                    "new_path": str(dest_file.relative_to(MEDIA_ROOT)),
-                    "new_name": dest_file.name
+                    "new_path": str(dest_file.relative_to(storage_root)),
+                    "new_name": dest_file.name,
+                    "storage": storage_id
                 })
             except Exception as e:
                 self._send_error_json(f"Error renombrando archivo: {e}", 500)
@@ -645,14 +761,16 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             rel_path = body.get("path") or query.get("path", [""])[0]
             destination = (body.get("destination") or query.get("destination", ["peliculas"])[0]).lower()
+            storage_id = str(body.get("storage") or query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
 
             if not rel_path or destination not in {"peliculas", "series"}:
                 self._send_error_json("Parámetros 'path' y 'destination' (peliculas/series) requeridos.", 400)
                 return
 
             try:
-                target_file = (MEDIA_ROOT / rel_path).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                storage_root = get_media_roots().get(storage_id)
+                target_file = resolve_media_file(storage_id, rel_path)
+                if storage_root is None or target_file is None:
                     self._send_error_json("Acceso denegado.", 403)
                     return
 
@@ -660,7 +778,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Archivo no encontrado.", 404)
                     return
 
-                target_dir = SERIES_DIR if destination == "series" else PELICULAS_DIR
+                target_dir = storage_root / ("series" if destination == "series" else "peliculas")
                 dest_file = target_dir / target_file.name
 
                 try:
@@ -672,8 +790,9 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 print(f"[✓] Vídeo movido a {destination}: {target_file.name}")
                 self._send_json({
                     "status": "ok",
-                    "new_path": str(dest_file.relative_to(MEDIA_ROOT)),
-                    "destination": destination
+                    "new_path": str(dest_file.relative_to(storage_root)),
+                    "destination": destination,
+                    "storage": storage_id
                 })
             except Exception as e:
                 self._send_error_json(f"Error moviendo archivo: {e}", 500)
@@ -684,14 +803,16 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             rel_path = body.get("path") or query.get("path", [""])[0]
             destination = (body.get("destination") or query.get("destination", ["peliculas"])[0]).lower()
+            storage_id = str(body.get("storage") or query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
 
             if not rel_path or destination not in {"peliculas", "series"}:
                 self._send_error_json("Parámetros 'path' y 'destination' requeridos.", 400)
                 return
 
             try:
-                target_file = (MEDIA_ROOT / rel_path).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                storage_root = get_media_roots().get(storage_id)
+                target_file = resolve_media_file(storage_id, rel_path)
+                if storage_root is None or target_file is None:
                     self._send_error_json("Acceso denegado.", 403)
                     return
 
@@ -699,7 +820,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Archivo no encontrado.", 404)
                     return
 
-                target_dir = SERIES_DIR if destination == "series" else PELICULAS_DIR
+                target_dir = storage_root / ("series" if destination == "series" else "peliculas")
                 for number in range(1000):
                     suffix = "" if number == 0 else ("_copia" if number == 1 else f"_copia{number}")
                     dest_name = f"{target_file.stem}{suffix}{target_file.suffix}"
@@ -716,8 +837,9 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                 print(f"[✓] Vídeo copiado a {destination}: {dest_name}")
                 self._send_json({
                     "status": "ok",
-                    "new_path": str(dest_file.relative_to(MEDIA_ROOT)),
-                    "destination": destination
+                    "new_path": str(dest_file.relative_to(storage_root)),
+                    "destination": destination,
+                    "storage": storage_id
                 })
             except Exception as e:
                 self._send_error_json(f"Error copiando archivo: {e}", 500)
@@ -727,14 +849,16 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/media/cover":
             body = self._read_json_body()
             rel_path = body.get("path") or query.get("path", [""])[0]
+            storage_id = str(body.get("storage") or query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
 
             if not rel_path:
                 self._send_error_json("Falta parámetro path.", 400)
                 return
 
             try:
-                target_file = (MEDIA_ROOT / rel_path).resolve()
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                storage_root = get_media_roots().get(storage_id)
+                target_file = resolve_media_file(storage_id, rel_path)
+                if storage_root is None or target_file is None:
                     self._send_error_json("Acceso denegado.", 403)
                     return
 
@@ -742,7 +866,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                     self._send_error_json("Archivo no encontrado.", 404)
                     return
 
-                cat = "series" if target_file.is_relative_to(SERIES_DIR) else "peliculas"
+                cat = "series" if target_file.is_relative_to(storage_root / "series") else "peliculas"
                 cover_script = FETCH_COVER_SCRIPT if FETCH_COVER_SCRIPT.exists() else (REPO_DIR / "fetch_cover.py")
                 if cover_script.exists():
                     subprocess.Popen(
@@ -751,7 +875,7 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
                         stderr=subprocess.DEVNULL,
                         start_new_session=True
                     )
-                self._send_json({"status": "fetching_cover", "path": rel_path})
+                self._send_json({"status": "fetching_cover", "path": rel_path, "storage": storage_id})
             except Exception as e:
                 self._send_error_json(f"Error invocando búsqueda de carátula: {e}", 500)
             return
@@ -766,14 +890,16 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         # 1. API: Borrar archivo de vídeo y su carátula
         if path == "/api/media":
             rel_path = query.get("path", [""])[0]
+            storage_id = (query.get("storage", [INTERNAL_STORAGE_ID])[0] or INTERNAL_STORAGE_ID).lower()
             if not rel_path:
                 self._send_error_json("Falta parámetro path.", 400)
                 return
 
             try:
-                target_file = (MEDIA_ROOT / rel_path).resolve()
+                storage_root = get_media_roots().get(storage_id)
+                target_file = resolve_media_file(storage_id, rel_path)
                 # Verificación estricta de seguridad: dentro de peliculas o series, archivo real y extensión de vídeo
-                if not (target_file.is_relative_to(PELICULAS_DIR) or target_file.is_relative_to(SERIES_DIR)):
+                if storage_root is None or target_file is None:
                     self._send_error_json("Acceso denegado: solo se pueden eliminar archivos de películas o series.", 403)
                     return
 
@@ -787,10 +913,12 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
 
                 # Borrar carátula específica si existe
                 cover_file = target_file.with_suffix(".jpg")
-                if cover_file.exists() and cover_file.is_file() and (cover_file.is_relative_to(PELICULAS_DIR) or cover_file.is_relative_to(SERIES_DIR)):
+                if (cover_file.exists() and cover_file.is_file()
+                        and (cover_file.is_relative_to(storage_root / "peliculas")
+                             or cover_file.is_relative_to(storage_root / "series"))):
                     cover_file.unlink()
 
-                self._send_json({"status": "deleted", "path": rel_path})
+                self._send_json({"status": "deleted", "path": rel_path, "storage": storage_id})
             except Exception as e:
                 self._send_error_json(f"Error eliminando archivo: {e}", 500)
             return
@@ -802,10 +930,19 @@ class MediaDashboardHandler(BaseHTTPRequestHandler):
         pass
 
 
+def ensure_media_directories() -> None:
+    """Crea películas/ y series/ en cada almacenamiento disponible."""
+    for storage_id, storage_root in get_media_roots().items():
+        try:
+            _ensure_storage_directories(storage_root)
+        except OSError as e:
+            if storage_id == INTERNAL_STORAGE_ID:
+                raise
+            print(f"[!] No se pudo preparar el almacenamiento {storage_id}: {e}", file=sys.stderr)
+
+
 def run_server(port: int = 8090) -> None:
-    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
-    PELICULAS_DIR.mkdir(parents=True, exist_ok=True)
-    SERIES_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_media_directories()
 
     server = ThreadingHTTPServer(("0.0.0.0", port), MediaDashboardHandler)
     print(f"=== 🎬 Android Media Dashboard activo en http://0.0.0.0:{port} ===")

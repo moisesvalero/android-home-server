@@ -11,6 +11,7 @@ import os
 import errno
 import sys
 import json
+import subprocess
 import shutil
 import tempfile
 import unittest
@@ -38,21 +39,29 @@ class TestMediaDashboardServer(unittest.TestCase):
         self.series_dir.mkdir(parents=True)
         self.dashboard_dir.mkdir(parents=True)
 
+        # Segunda raíz (microSD) para probar la biblioteca con dos almacenamientos.
+        self.external_media_root = (self.test_dir / "external_media").resolve()
+        self.external_peliculas_dir = self.external_media_root / "peliculas"
+        self.external_series_dir = self.external_media_root / "series"
+        self.external_peliculas_dir.mkdir(parents=True)
+        self.external_series_dir.mkdir(parents=True)
+
         # Configurar variables del módulo
         self.orig_media_root = dashboard_server.MEDIA_ROOT
-        self.orig_pelis = dashboard_server.PELICULAS_DIR
-        self.orig_series = dashboard_server.SERIES_DIR
         self.orig_html = dashboard_server.DASHBOARD_HTML
 
         dashboard_server.MEDIA_ROOT = self.media_root
-        dashboard_server.PELICULAS_DIR = self.peliculas_dir
-        dashboard_server.SERIES_DIR = self.series_dir
         dashboard_server.DASHBOARD_HTML = REPO_ROOT / "media_server" / "dashboard" / "index.html"
 
+        self.external_root_patch = patch.object(
+            dashboard_server, "get_external_media_root",
+            return_value=self.external_media_root,
+        )
+        self.external_root_patch.start()
+
     def tearDown(self):
+        self.external_root_patch.stop()
         dashboard_server.MEDIA_ROOT = self.orig_media_root
-        dashboard_server.PELICULAS_DIR = self.orig_pelis
-        dashboard_server.SERIES_DIR = self.orig_series
         dashboard_server.DASHBOARD_HTML = self.orig_html
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
@@ -82,6 +91,170 @@ class TestMediaDashboardServer(unittest.TestCase):
         self.assertIn("free_gb", output)
         self.assertIn("percent_used", output)
 
+    def test_storage_api_lists_internal_and_external(self):
+        handler = self._create_mock_handler("GET", "/api/storage")
+        handler.do_GET()
+        handler.send_response.assert_called_with(200)
+        output = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        storages = {entry["id"]: entry for entry in output["storages"]}
+        self.assertEqual(set(storages), {"internal", "external"})
+        self.assertEqual(storages["external"]["label"], "MicroSD")
+        for entry in storages.values():
+            self.assertIn("total_gb", entry)
+            self.assertIn("free_gb", entry)
+            self.assertIn("percent_used", entry)
+
+    def test_media_list_tags_items_from_both_storages(self):
+        (self.peliculas_dir / "interna.mp4").write_bytes(b"INTERNA")
+        (self.external_peliculas_dir / "en_sd.mp4").write_bytes(b"SD")
+
+        handler = self._create_mock_handler("GET", "/api/media")
+        handler.do_GET()
+        items = {item["filename"]: item for item in json.loads(handler.wfile.getvalue().decode("utf-8"))}
+
+        self.assertEqual(items["interna.mp4"]["storage"], "internal")
+        self.assertEqual(items["interna.mp4"]["rel_path"], "peliculas/interna.mp4")
+        self.assertEqual(items["en_sd.mp4"]["storage"], "external")
+        self.assertEqual(items["en_sd.mp4"]["rel_path"], "peliculas/en_sd.mp4")
+
+    def test_stream_and_cover_work_from_external_storage(self):
+        video = self.external_peliculas_dir / "sd_video.mp4"
+        cover = self.external_peliculas_dir / "sd_video.jpg"
+        video.write_bytes(b"SDVIDEO")
+        cover.write_bytes(b"\xff\xd8\xff\xe0SDCOVER")
+
+        stream_handler = self._create_mock_handler(
+            "GET", "/api/stream?path=peliculas/sd_video.mp4&storage=external"
+        )
+        stream_handler.do_GET()
+        stream_handler.send_response.assert_called_with(200)
+        self.assertEqual(stream_handler.wfile.getvalue(), b"SDVIDEO")
+
+        cover_handler = self._create_mock_handler(
+            "GET", "/api/cover?path=peliculas/sd_video.jpg&storage=external"
+        )
+        cover_handler.do_GET()
+        cover_handler.send_response.assert_called_with(200)
+        self.assertEqual(cover_handler.wfile.getvalue(), b"\xff\xd8\xff\xe0SDCOVER")
+
+    def test_path_traversal_cannot_cross_storage_roots(self):
+        (self.peliculas_dir / "interna.mp4").write_bytes(b"INTERNA")
+        (self.external_peliculas_dir / "en_sd.mp4").write_bytes(b"SD")
+
+        # Desde la raíz interna, intentar salir a la SD.
+        handler = self._create_mock_handler(
+            "GET", "/api/stream?path=../external_media/peliculas/en_sd.mp4&storage=internal"
+        )
+        handler.do_GET()
+        handler.send_error.assert_called_with(403, "Acceso denegado.")
+
+        # Y desde la SD, intentar salir a la raíz interna.
+        handler2 = self._create_mock_handler(
+            "GET", "/api/cover?path=../media/peliculas/interna.mp4&storage=external"
+        )
+        handler2.do_GET()
+        handler2.send_error.assert_called_with(403, "Acceso denegado.")
+
+    @patch("subprocess.Popen")
+    def test_upload_can_target_external_storage(self, mock_popen):
+        video_content = b"S" * (96 * 1024)
+        headers = {"Content-Length": str(len(video_content))}
+        handler = self._create_mock_handler(
+            "POST",
+            "/api/upload?name=SD.mp4&category=series&storage=external",
+            body=video_content,
+            headers=headers,
+        )
+        handler.do_POST()
+        res = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(res.get("status"), "ok")
+        self.assertEqual(res.get("storage"), "external")
+        saved_file = self.external_series_dir / "SD.mp4"
+        self.assertEqual(saved_file.read_bytes(), video_content)
+        self.assertFalse((self.series_dir / "SD.mp4").exists())
+
+    def test_rename_and_delete_external_storage(self):
+        video = self.external_peliculas_dir / "viejo.mp4"
+        cover = self.external_peliculas_dir / "viejo.jpg"
+        video.write_bytes(b"VIDEO")
+        cover.write_bytes(b"COVER")
+
+        body = json.dumps({
+            "path": "peliculas/viejo.mp4", "new_name": "nuevo.mp4", "storage": "external"
+        }).encode("utf-8")
+        handler = self._create_mock_handler(
+            "POST", "/api/media/rename", body=body,
+            headers={"Content-Length": str(len(body))},
+        )
+        handler.do_POST()
+        res = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(res.get("status"), "ok")
+        self.assertTrue((self.external_peliculas_dir / "nuevo.mp4").exists())
+        self.assertTrue((self.external_peliculas_dir / "nuevo.jpg").exists())
+
+        delete_handler = self._create_mock_handler(
+            "DELETE", "/api/media?path=peliculas/nuevo.mp4&storage=external"
+        )
+        delete_handler.do_DELETE()
+        delete_res = json.loads(delete_handler.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(delete_res.get("status"), "deleted")
+        self.assertFalse((self.external_peliculas_dir / "nuevo.mp4").exists())
+        self.assertFalse((self.external_peliculas_dir / "nuevo.jpg").exists())
+
+    def test_move_and_copy_use_the_item_storage(self):
+        video = self.external_peliculas_dir / "mover.mp4"
+        video.write_bytes(b"VIDEO")
+
+        body = json.dumps({
+            "path": "peliculas/mover.mp4", "destination": "series", "storage": "external"
+        }).encode("utf-8")
+        move_handler = self._create_mock_handler(
+            "POST", "/api/media/move", body=body,
+            headers={"Content-Length": str(len(body))},
+        )
+        move_handler.do_POST()
+        move_res = json.loads(move_handler.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(move_res.get("status"), "ok")
+        self.assertTrue((self.external_series_dir / "mover.mp4").exists())
+        self.assertFalse((self.series_dir / "mover.mp4").exists())
+
+        copy_body = json.dumps({
+            "path": "series/mover.mp4", "destination": "peliculas", "storage": "external"
+        }).encode("utf-8")
+        copy_handler = self._create_mock_handler(
+            "POST", "/api/media/copy", body=copy_body,
+            headers={"Content-Length": str(len(copy_body))},
+        )
+        copy_handler.do_POST()
+        copy_res = json.loads(copy_handler.wfile.getvalue().decode("utf-8"))
+        self.assertEqual(copy_res.get("status"), "ok")
+        self.assertTrue((self.external_peliculas_dir / "mover.mp4").exists())
+        self.assertFalse((self.peliculas_dir / "mover.mp4").exists())
+
+    def test_move_on_sd_survives_os_link_eperm_without_copying(self):
+        # En la SD FUSE de Android os.link existe pero da EPERM. Un mover debe
+        # reservar el nombre y hacer os.replace, no copiar el vídeo completo.
+        video = self.external_peliculas_dir / "mover_eperm.mp4"
+        target = self.external_series_dir / "mover_eperm.mp4"
+        video.write_bytes(b"VIDEO")
+        with patch.object(
+            dashboard_server.os, "link",
+            side_effect=PermissionError(errno.EPERM, "Operation not permitted"),
+        ), patch("shutil.copyfileobj", side_effect=AssertionError("no debe copiar el vídeo")):
+            dashboard_server.transfer_video(video, target)
+        self.assertEqual(target.read_bytes(), b"VIDEO")
+        self.assertFalse(video.exists())
+
+    def test_sd_inserted_after_start_becomes_available(self):
+        # Arrancar sin SD y meterla después: el sondeo de métricas debe crear
+        # media/peliculas|series y empezar a anunciarla sin reiniciar el server.
+        shutil.rmtree(self.external_media_root)
+        self.assertFalse(self.external_media_root.exists())
+        storages = {entry["id"] for entry in dashboard_server.get_storage_metrics_list()}
+        self.assertIn("external", storages)
+        self.assertTrue(self.external_peliculas_dir.is_dir())
+        self.assertTrue(self.external_series_dir.is_dir())
+
     def test_system_metrics_api(self):
         with patch("subprocess.check_output") as mock_subprocess:
             def side_effect(cmd, **kwargs):
@@ -105,6 +278,7 @@ class TestMediaDashboardServer(unittest.TestCase):
             self.assertEqual(data["battery"]["temperature"], 26.0)
             self.assertEqual(data["battery"]["status"], "DISCHARGING")
             self.assertTrue(data["battery"]["available"])
+            self.assertIn("external", {s["id"] for s in data["storages"]})
 
     def test_system_metrics_api_fallback_when_subprocess_fails(self):
         with patch("subprocess.check_output", side_effect=FileNotFoundError("termux-battery-status no encontrado")):
@@ -423,3 +597,135 @@ class TestMediaDashboardServer(unittest.TestCase):
         self.assertEqual((self.series_dir / "film.mp4").read_bytes(), b"original")
         self.assertEqual((self.series_dir / "film_copia.mp4").read_bytes(), b"original")
         self.assertEqual((self.series_dir / "film_copia2.mp4").read_bytes(), b"new")
+
+
+class TestSetupMediaServer(unittest.TestCase):
+    def test_setup_adds_sd_media_dirs_with_physical_path(self):
+        script = (REPO_ROOT / "media_server" / "setup_media_server.sh").read_text(encoding="utf-8")
+        inicio = script.index("# 4b.")
+        fin = script.index("# 5. Copiar script")
+        bloque = script[inicio:fin]
+        with tempfile.TemporaryDirectory(prefix="poco_setup_sd_") as tmp:
+            root = Path(tmp).resolve()
+            volume = root / "AB12-CD34"
+            app_files = volume / "Android" / "data" / "com.termux" / "files"
+            app_files.mkdir(parents=True)
+            home = root / "home"
+            storage = home / "storage"
+            storage.mkdir(parents=True)
+            (storage / "external-1").symlink_to(app_files, target_is_directory=True)
+            config_dir = root / "config"
+            config_dir.mkdir()
+            config = config_dir / "minidlna.conf"
+            config.write_text("# base\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["CONFIG_DIR"] = str(config_dir)
+            result = subprocess.run(
+                ["/bin/bash", "-c", "set -euo pipefail\n" + bloque],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            contenido = config.read_text(encoding="utf-8")
+            self.assertIn(f"media_dir=V,{volume}/media/peliculas", contenido)
+            self.assertIn(f"media_dir=V,{volume}/media/series", contenido)
+            self.assertTrue((volume / "media" / "peliculas").is_dir())
+            self.assertTrue((volume / "media" / "series").is_dir())
+
+
+class TestExternalStorageDiscovery(unittest.TestCase):
+    def test_detects_volume_from_termux_external_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="poco_sd_discovery_") as tmp:
+            root = Path(tmp).resolve()
+            volume = root / "AB12-CD34"
+            app_files = volume / "Android" / "data" / "com.termux" / "files"
+            app_files.mkdir(parents=True)
+            home = root / "home"
+            (home / "storage").mkdir(parents=True)
+            (home / "storage" / "external-1").symlink_to(app_files, target_is_directory=True)
+
+            with patch.object(dashboard_server, "HOME_DIR", home):
+                self.assertEqual(dashboard_server.get_external_media_root(), volume / "media")
+
+    def test_ignores_internal_emulated_storage(self):
+        with tempfile.TemporaryDirectory(prefix="poco_sd_discovery_") as tmp:
+            root = Path(tmp).resolve()
+            internal = root / "emulated" / "0" / "Android" / "data" / "com.termux" / "files"
+            internal.mkdir(parents=True)
+            home = root / "home"
+            (home / "storage").mkdir(parents=True)
+            (home / "storage" / "external-0").symlink_to(internal, target_is_directory=True)
+
+            with patch.object(dashboard_server, "HOME_DIR", home):
+                self.assertIsNone(dashboard_server.get_external_media_root())
+
+    def test_returns_none_when_there_are_no_links(self):
+        with tempfile.TemporaryDirectory(prefix="poco_sd_discovery_") as tmp:
+            with patch.object(dashboard_server, "HOME_DIR", Path(tmp).resolve()):
+                self.assertIsNone(dashboard_server.get_external_media_root())
+
+
+class TestDualStorageFrontend(unittest.TestCase):
+    def setUp(self):
+        self.html = (REPO_ROOT / "media_server" / "dashboard" / "index.html").read_text(encoding="utf-8")
+
+    def test_storage_controls_and_i18n(self):
+        self.assertIn('id="btn-storage-internal"', self.html)
+        self.assertIn('id="btn-storage-external"', self.html)
+        self.assertIn('data-i18n="uploadStorageLabel"', self.html)
+        self.assertIn('data-i18n-aria="uploadStorageAria"', self.html)
+        self.assertEqual(self.html.count('storageCardWithSd:'), 2)
+        self.assertEqual(self.html.count('hwStorageWithSd:'), 2)
+        self.assertIn('function setUploadStorage(', self.html)
+        self.assertIn("let activeUploadStorage = 'internal';", self.html)
+
+    def test_storage_is_propagated_to_requests(self):
+        self.assertIn("storage: storage", self.html)
+        self.assertIn("&storage=${encodeURIComponent(item.storage || 'internal')}", self.html)
+        self.assertIn('storage=${encodeURIComponent(storageId)}', self.html)
+        self.assertIn('uploadManager.addFiles(compatible, activeUploadCategory, activeUploadStorage);', self.html)
+        self.assertIn("&storage=${encodeURIComponent(activeUploadStorage)}", self.html)
+
+
+class TestStartServicesScript(unittest.TestCase):
+    def _run_script(self, hermes_present):
+        with tempfile.TemporaryDirectory(prefix="start_services_test_") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log = root / "calls.log"
+
+            def stub(name, body):
+                path = bin_dir / name
+                path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+                path.chmod(0o755)
+
+            stub("termux-wake-lock", f'echo wake >> "{log}"')
+            stub("sshd", f'echo sshd >> "{log}"')
+            stub("pgrep", "exit 1")
+            # En un arranque limpio pm2 describe sale con código 1 y stdout vacío.
+            stub("pm2", f'echo "$*" >> "{log}"\n'
+                        f'if [ "$1" = describe ] && [ {1 if hermes_present else 0} = 0 ]; then exit 1; fi\n'
+                        'exit 0')
+            home = root / "home"
+            (home / ".termux" / "boot").mkdir(parents=True)
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+            result = subprocess.run(
+                ["/bin/bash", str(REPO_ROOT / "start-services.sh")],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return log.read_text(encoding="utf-8")
+
+    def test_clean_boot_runs_pm2_resurrect(self):
+        calls = self._run_script(hermes_present=False)
+        self.assertIn("describe hermes", calls)
+        self.assertIn("resurrect", calls)
+        self.assertIn("sshd", calls)
+
+    def test_when_hermes_is_online_does_not_resurrect(self):
+        calls = self._run_script(hermes_present=True)
+        self.assertNotIn("resurrect", calls)

@@ -88,7 +88,7 @@ Para garantizar máxima longevidad y seguridad contra sobrecalentamiento:
 ### 🚀 Instalación Rápida en 3 Pasos (Manual)
 
 #### 1. Prepara Termux en el móvil Android
-1. Instala **Termux** y **Termux:API** desde [F-Droid](https://f-droid.org) (evita Google Play).
+1. Instala **Termux**, **Termux:API** y **Termux:Boot** desde [F-Droid](https://f-droid.org) (evita Google Play); abre Termux:Boot una vez.
 2. En los ajustes de Android, desactiva la optimización de batería para Termux (*Ajustes → Aplicaciones → Termux → Batería → "Sin restricciones"*).
 
 #### 2. Clona el repositorio y configura variables
@@ -126,6 +126,7 @@ Abre desde el navegador de tu ordenador o tablet en la misma red Wi-Fi:
 
 * **Bento Telemetry Card:** Muestra en vivo la temperatura del procesador con código de color, pulso del sistema, nivel de batería, memoria RAM y gigas libres de flash UFS.
 * **Cola de Subidas Drag & Drop:** Suelta vídeos con subida concurrente y streaming a disco por bloques de 64 KB con limpieza de parciales si se interrumpe la red.
+* **Memoria interna + microSD:** si Termux tiene permiso de almacenamiento y hay una tarjeta insertada, la biblioteca y MiniDLNA usan ambas a la vez. El selector «Guardar en» elige el destino de las subidas.
 * **Carátulas HD Automáticas (`fetch_cover.py`):** Rastrea las APIs de IMDb y TVMaze para asociar el póster oficial en alta definición a cada título.
 * **Streaming a la Smart TV:** Pulsa **Fuentes** (o *Dispositivos Conectados*) en el mando de tu televisión y selecciona **Android Media Server**.
 * **El "Botón Mágico" (Conversión sin saturar el móvil):** Si tu televisor rechaza archivos `.avi` antiguos de DivX/Xvid, un micro-asistente silencioso en tu PC/Mac (`media_server/mac_helper.py` o `enviar_al_servidor.sh`) convierte el archivo con `ffmpeg` nativo por hardware en 1 clic y lo transfiere al servidor ya optimizado.
@@ -232,7 +233,7 @@ To ensure long-term reliability and safety:
 ### 🚀 Quickstart in 3 Steps (Manual)
 
 #### 1. Setup Termux on Android
-1. Install **Termux** and **Termux:API** from [F-Droid](https://f-droid.org) (avoid the outdated Play Store version).
+1. Install **Termux**, **Termux:API** and **Termux:Boot** from [F-Droid](https://f-droid.org) (avoid the outdated Play Store version); open Termux:Boot once.
 2. Disable Android battery optimization for Termux (*Settings → Apps → Termux → Battery → "Unrestricted"*).
 
 #### 2. Clone and Configure
@@ -270,6 +271,7 @@ Open from any browser on your home Wi-Fi network:
 
 * **Bento Telemetry Card:** Live CPU temperature with color coding, system pulse, battery level, RAM usage, and available UFS flash storage.
 * **Drag & Drop Upload Queue:** Bulk upload videos with 64 KB chunk disk streaming and automatic partial cleanup on network disconnects.
+* **Internal storage + microSD:** when Termux has storage permission and a card is inserted, the library and MiniDLNA use both at once. The “Save to” selector chooses the upload destination.
 * **Auto HD Posters (`fetch_cover.py`):** Queries IMDb and TVMaze to attach official high-definition posters.
 * **Smart TV Streaming:** Press **Sources** on your TV remote and select **Android Media Server**.
 * **The "Magic Button" (No-CPU Transcoding):** If your TV rejects legacy `.avi` files (DivX/Xvid), a lightweight assistant on your Mac/PC (`media_server/mac_helper.py` or `enviar_al_servidor.sh`) uses hardware `ffmpeg` to transcode to MP4 H.264/AAC with 1 click, pushing it straight to the phone ready to play.
